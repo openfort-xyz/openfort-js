@@ -1,5 +1,11 @@
 # @openfort/openfort-js
 
+## 2.8.0
+
+### Minor Changes
+
+- [#409](https://github.com/openfort-xyz/openfort-js/pull/409) [`9f9d8f2`](https://github.com/openfort-xyz/openfort-js/commit/9f9d8f218a7b6c9e3376a6d588af40c0eee8d8b4) Thanks [@jamalavedra](https://github.com/jamalavedra)! - Added `metadata` to `User`. `user.get()` returns the custom metadata your backend sets on the user.
+
 ## 2.7.0
 
 ### Minor Changes
