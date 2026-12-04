@@ -148,6 +148,31 @@ describe('AuthManager', () => {
     })
   })
 
+  describe('getUser', () => {
+    it('returns the metadata set from the backend', async () => {
+      const metadata = { acceptedTerms: true, termsVersion: '2026-11', consent: { marketing: false } }
+      const backend = createBackendStub()
+      backend.userApi.meV2.mockResolvedValue({ data: { ...sessionResponse.data.user, metadata } })
+      const { manager } = createManager(backend)
+      const user = await manager.getUser(firstPartyAuth)
+      expect(user.metadata).toEqual(metadata)
+    })
+
+    it('preserves empty metadata objects and omits metadata when absent', async () => {
+      const backend = createBackendStub()
+      backend.userApi.meV2
+        .mockResolvedValueOnce({ data: { ...sessionResponse.data.user, metadata: {} } })
+        .mockResolvedValueOnce({ data: { ...sessionResponse.data.user } })
+      const { manager } = createManager(backend)
+
+      const emptyMetaUser = await manager.getUser(firstPartyAuth)
+      expect(emptyMetaUser.metadata).toEqual({})
+
+      const absentMetaUser = await manager.getUser(firstPartyAuth)
+      expect(absentMetaUser.metadata).toBeUndefined()
+    })
+  })
+
   describe('credential handling', () => {
     it('sends the session token only in the authorization header', async () => {
       const { manager, backend } = createManager()
