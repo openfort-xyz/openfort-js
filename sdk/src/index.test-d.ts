@@ -23,6 +23,7 @@ describe('API return types', () => {
   it('resolves concrete types rather than any', () => {
     expectTypeOf(openfort.user.get()).toEqualTypeOf<Promise<User>>()
     expectTypeOf(openfort.user.get()).not.toBeAny()
+    expectTypeOf<User['metadata']>().toEqualTypeOf<Record<string, unknown> | undefined>()
   })
 
   it('exposes the enum as a value, not a bare number', () => {
