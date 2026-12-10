@@ -41,14 +41,14 @@ jobs:
         uses: actions/checkout@v7.0.1
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v6.1.0
+        uses: pnpm/action-setup@v6.1.1
         with:
           version: 10.16.1
 
       # No dependency cache on the publishing job: the store is resolved from
       # the lockfile instead. Costs roughly 30s on an infrequent job.
       - name: Set up Node.js
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
