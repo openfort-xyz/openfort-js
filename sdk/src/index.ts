@@ -5,7 +5,7 @@ import { Openfort } from './core/openfort'
 
 // Export API namespaces
 // biome-ignore lint/performance/noBarrelFile: Main SDK entry point needs to export all public APIs
-export { AuthApi } from './api/auth'
+export { AuthApi, UserApi } from './api/auth'
 export { EmbeddedWalletApi } from './api/embeddedWallet'
 export {
   type CreateFundingSessionParams,
@@ -41,7 +41,6 @@ export {
   type WalletPayMethodId,
 } from './api/funding'
 export { ProxyApi } from './api/proxy'
-export { UserApi } from './api/user'
 // Export error handling
 export {
   OPENFORT_AUTH_ERROR_CODES,

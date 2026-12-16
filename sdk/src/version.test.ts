@@ -13,9 +13,6 @@ describe('version', () => {
   })
 
   it('VERSION matches sdk/package.json', () => {
-    // version.ts is regenerated from package.json by copyVersion.cjs at build
-    // time. If they drift, Sentry's `release` tag will lie about which build
-    // emitted an event — fail loudly instead.
     expect(VERSION).toBe(pkg.version)
   })
 

@@ -24,7 +24,7 @@
     "dev": "NODE_ENV=development pnpm rollup --config rollup.config.js --watch",
     "check": "biome check --write src",
     "format": "biome format --write src",
-    "build": "pnpm packageList && node copyVersion.cjs && NODE_ENV=production pnpm rollup --config rollup.config.js && rm -rf dist/types && for n in index errors types; do cp \"dist/$n.d.ts\" \"dist/$n.d.cts\"; done",
+    "build": "pnpm packageList && NODE_ENV=production pnpm rollup --config rollup.config.js && rm -rf dist/types && for n in index errors types; do cp \"dist/$n.d.ts\" \"dist/$n.d.cts\"; done",
     "stats": "open ./stats.html",
     "size": "size-limit"
   },
@@ -48,7 +48,6 @@
     "@ethersproject/keccak256": "5.8.0",
     "@ethersproject/providers": "5.8.0",
     "@ethersproject/transactions": "5.8.0",
-    "@openfort/shield-js": "0.2.2",
     "@sentry/browser": "9.47.1",
     "@sentry/core": "9.47.1",
     "axios": "1.20.0",
@@ -100,6 +99,7 @@
   },
   "devDependencies": {
     "@openfort/openapi-clients": "workspace:*",
+    "@openfort/shield-js": "0.2.2",
     "@rollup/plugin-commonjs": "^25.0.8",
     "@rollup/plugin-json": "^6.1.0",
     "@rollup/plugin-node-resolve": "^15.3.1",
@@ -122,9 +122,7 @@
     "./dist/sdk/src/index.js",
     "./dist/cjs/sdk/src/index.cjs",
     "./dist/sdk/src/wallets/evm/types.js",
-    "./dist/cjs/sdk/src/wallets/evm/types.cjs",
-    "./dist/sdk/src/wallets/messaging/browserMessenger/backwardCompatibility.js",
-    "./dist/cjs/sdk/src/wallets/messaging/browserMessenger/backwardCompatibility.cjs"
+    "./dist/cjs/sdk/src/wallets/evm/types.cjs"
   ],
   "size-limit": [
     {

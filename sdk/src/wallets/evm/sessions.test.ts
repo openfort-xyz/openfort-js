@@ -75,3 +75,47 @@ describe('revokeSession', () => {
     expect(signer.disconnect).not.toHaveBeenCalled()
   })
 })
+
+it('grants permissions with the first permission policy limit and submitted session signature', async () => {
+  const signer = createSigner()
+  const backendClient = createBackendClient()
+  const { createSession, signatureSession } = backendClient.sessionsApi
+  createSession.mockResolvedValue({ data: { id: 'session', nextAction: { payload: { signableHash: '0xabc' } } } })
+  signatureSession.mockResolvedValue({ data: { id: 'session', validUntil: 123, whitelist: ['0xabc'] } })
+  const result = await registerSession({
+    params: [
+      {
+        account: '0xdef',
+        expiry: 60,
+        permissions: [
+          {
+            type: 'contract-call',
+            data: { address: '0xabc' },
+            policies: [{ type: { custom: 'call-limit' }, data: { limit: 3 } }],
+          },
+        ],
+      },
+    ],
+    signer,
+    account: { ...account, chainId: 1 },
+    authentication,
+    backendClient,
+    feeSponsorshipId: 'sponsor',
+  } as never)
+  expect(createSession).toHaveBeenCalledWith(
+    {
+      createSessionRequest: expect.objectContaining({
+        address: '0xdef',
+        chainId: 1,
+        account: 'acc_1',
+        whitelist: ['0xabc'],
+        limit: 3,
+        policy: 'sponsor',
+        optimistic: false,
+      }),
+    },
+    { headers: expect.objectContaining({ 'x-project-key': 'pk_test' }) }
+  )
+  expect(signer.sign).toHaveBeenCalledWith('0xabc')
+  expect(result).toMatchObject({ expiry: 123, permissionsContext: 'session' })
+})

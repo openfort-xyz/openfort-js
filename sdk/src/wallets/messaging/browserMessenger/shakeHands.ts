@@ -1,18 +1,14 @@
 import { randomUUID } from '../../../utils/crypto'
-import { DEPRECATED_PENPAL_PARTICIPANT_ID } from './backwardCompatibility'
-import connectCallHandler from './connectCallHandler'
 import connectRemoteProxy from './connectRemoteProxy'
 import getPromiseWithResolvers from './getPromiseWithResolvers'
 import { isAck1Message, isAck2Message, isSynMessage } from './guards'
 import type Messenger from './messengers/Messenger'
-import { extractMethodPathsFromMethods } from './methodSerialization'
 import namespace from './namespace'
 import PenpalError from './PenpalError'
 import type { Ack1Message, Ack2Message, Log, Message, Methods, RemoteProxy, SynMessage } from './types'
 
 type Options = {
   messenger: Messenger
-  methods: Methods
   timeout: number | undefined
   channel: string | undefined
   log: Log | undefined
@@ -31,70 +27,10 @@ type HandshakeResult<TMethods extends Methods> = {
   destroy: () => void
 }
 
-/**
- * Attempts to establish communication with the remote via a handshake protocol.
- * The handshake protocol fulfills a few requirements:
- *
- * 1. One participant in the handshake may not be available when the other
- *    participant starts the handshake. For example, a document inside an iframe
- *    may not be loaded when the parent window starts a handshake.
- * 2. While #1 could be solved by having the consumer of Penpal specify which
- *    participant should initiate the handshake, we'd rather avoid this
- *    unnecessary cognitive load.
- * 3. While #1 could be solved by having the consumer of Penpal specify which
- *    participant is the "parent" or "child" and then having Penpal assume
- *    the child should initiate the handshake, we'd rather avoid parent-child
- *    terminology since Penpal can support communication between two
- *    participants where neither would be considered a parent nor child. It may
- *    also be too presumptive that the child should always initiate the
- *    handshake.
- * 4. For robustness, each participant must know that the other participant is
- *    receiving its messages for the handshake to be considered complete.
- * 5. The handshake should support a participant attempting to
- *    re-establish the connection. This can occur, for example, if an end user
- *    were to right-click within an iframe and click reload.
- * 6. The handshake should allow a Messenger to easily attach something to
- *    a handshake message from one participant to the other unidirectionally
- *    (rather than from both participants to each other).
- *    This is important when a participant needs to be in charge of, for
- *    example, creating a MessageChannel and sending one MessagePort from the
- *    MessagePort pair to the other participant. If both participants attempted
- *    to do this it could lead to confusion.
- * 7. The handshake ideally shouldn't require sending handshake messages on an
- *    interval (retrying until the other participant is ready to receive them).
- *    Intervals can increase compute resources if the interval is too short
- *    or increase latency if the interval is too long. While we could make this
- *    configurable, it's additional mental load for the consumer. Additionally,
- *    setInterval and setTimeout are not available within some contexts
- *    (like AudioWorklet), where a consumer may like to use Penpal.
- *
- * To accomplish these requirements, the handshake protocol is as follows:
- * 1. Each participant generates a random participant ID.
- * 2. As soon as possible, each participant sends a SYN message containing its
- *    participant ID to the other participant.
- * 3. When the SYN messages were sent, one of the participants may not have
- *    been ready to receive the SYN message from the other. At least one
- *    of the participants was ready, however, and should have received a SYN
- *    message from the other participant. Each participant that did receive
- *    a SYN message knows for sure that the other participant is now ready
- *    to receive a SYN message, so it will send another SYN message in case
- *    the other participant did not receive the first SYN message. This
- *    ultimately results in each participant sending two SYN messages.
- * 4. Each participant now should have received at least one SYN message from
- *    the other participant. Each participant compares their own ID with the
- *    other participant's ID. Whichever participant has the higher ID
- *    (using a simple string comparison) is considered the handshake leader
- *    and will send an ACK1 message to the other participant.
- * 5. At this point, the handshake leader does not know whether the other
- *    participant is actually receiving messages. The participant receiving
- *    the ACK1 message will respond with an ACK2, informing the handshake
- *    leader that it is indeed receiving messages.
- * 6. At this point, both participants know the other is receiving messages
- *    and the handshake is complete.
- */
+// Both peers send SYN twice in case the first arrived before the listener.
+// The larger participant ID sends ACK1, the other replies ACK2 with a port.
 const shakeHands = <TMethods extends Methods>({
   messenger,
-  methods,
   timeout,
   channel,
   log,
@@ -102,15 +38,9 @@ const shakeHands = <TMethods extends Methods>({
 }: Options): Promise<HandshakeResult<TMethods>> => {
   const participantId = randomUUID()
   let remoteParticipantId: string
-  // Participant the connection was completed (or last re-completed) with.
-  // Used to tell a genuine remote reload (NEW participant re-handshakes)
-  // apart from duplicate ACKs of the SAME participant, which the protocol
-  // produces routinely — see connectCallHandlerAndMethodProxies.
   let completedRemoteParticipantId: string | undefined
   const destroyHandlers: (() => void)[] = []
   let isComplete = false
-
-  const methodPaths = extractMethodPathsFromMethods(methods)
 
   const { promise, resolve, reject } = getPromiseWithResolvers<HandshakeResult<TMethods>, PenpalError>()
 
@@ -127,19 +57,9 @@ const shakeHands = <TMethods extends Methods>({
     }
   }
 
-  const connectCallHandlerAndMethodProxies = () => {
+  const completeHandshake = () => {
     if (isComplete) {
-      // The remote finished another handshake after this connection was
-      // already established. Only a handshake from a NEW participant means
-      // the remote page actually reloaded (in-memory state gone, in-flight
-      // calls dropped). Duplicate ACKs from the SAME participant are protocol
-      // noise: the deprecated wire format bypasses the remote's SYN dedup, so
-      // a deprecated-protocol peer (e.g. talking to a React Native WebView)
-      // answers each of our two SYNs with its own ACK1, and the second one
-      // lands here on every healthy connection. A remote that only ever
-      // presents the shared deprecated participant id can therefore never be
-      // reload-detected — an accepted trade-off, since a false reload report
-      // (Sentry error + connection-lost event) is worse than a missed one.
+      // RN can yield duplicate ACKs. Only a new participant means a reload.
       if (remoteParticipantId !== completedRemoteParticipantId) {
         completedRemoteParticipantId = remoteParticipantId
         log?.('Remote participant re-connected after handshake completion')
@@ -147,8 +67,6 @@ const shakeHands = <TMethods extends Methods>({
       }
       return
     }
-
-    destroyHandlers.push(connectCallHandler(messenger, methods, channel, log))
 
     const { remoteProxy, destroy: destroyMethodProxies } = connectRemoteProxy<TMethods>(messenger, channel, log)
 
@@ -183,11 +101,7 @@ const shakeHands = <TMethods extends Methods>({
   const handleSynMessage = (message: SynMessage) => {
     log?.('Received handshake SYN', message)
 
-    if (
-      message.participantId === remoteParticipantId &&
-      // TODO: Used for backward-compatibility. Remove in next major version.
-      remoteParticipantId !== DEPRECATED_PENPAL_PARTICIPANT_ID
-    ) {
+    if (message.participantId === remoteParticipantId) {
       return
     }
 
@@ -197,12 +111,7 @@ const shakeHands = <TMethods extends Methods>({
     // when we sent the first SYN message.
     sendSynMessage()
 
-    const isHandshakeLeader =
-      participantId > remoteParticipantId ||
-      // TODO: Used for backward-compatibility. Remove in next major version.
-      remoteParticipantId === DEPRECATED_PENPAL_PARTICIPANT_ID
-
-    if (!isHandshakeLeader) {
+    if (participantId <= remoteParticipantId) {
       return
     }
 
@@ -210,7 +119,7 @@ const shakeHands = <TMethods extends Methods>({
       namespace,
       channel,
       type: 'ACK1',
-      methodPaths,
+      methodPaths: [],
     }
     log?.('Sending handshake ACK1', ack1Message)
 
@@ -237,12 +146,12 @@ const shakeHands = <TMethods extends Methods>({
       return
     }
 
-    connectCallHandlerAndMethodProxies()
+    completeHandshake()
   }
 
   const handleAck2Message = (message: Ack2Message) => {
     log?.('Received handshake ACK2', message)
-    connectCallHandlerAndMethodProxies()
+    completeHandshake()
   }
 
   const handleMessage = (message: Message) => {

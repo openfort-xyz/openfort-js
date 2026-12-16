@@ -4,7 +4,7 @@ import type {
   FundingSessionResponse,
   SetPaymentMethodRequest,
 } from '@openfort/openapi-clients/dist/backend'
-import { withApiError } from '../core/errors/withApiError'
+import { call } from '../core/errors/withApiError'
 
 /**
  * Funding (cross-chain wallet deposit) resource.
@@ -434,14 +434,10 @@ export class FundingApi {
   /** Funding session sub-resource: create → setPaymentMethod → get/wait. */
   public readonly sessions = {
     create: async (params: CreateFundingSessionParams): Promise<FundingSession> => {
-      const response = await withApiError(
-        async () =>
-          (
-            await this.fundingApi.createFundingSession({
-              createFundingSessionRequest: params as CreateFundingSessionRequest,
-            })
-          ).data,
-        { context: 'funding.sessions.create' }
+      const response = await call('funding.sessions.create', () =>
+        this.fundingApi.createFundingSession({
+          createFundingSessionRequest: params as CreateFundingSessionRequest,
+        })
       )
       return this.remember(FundingApi.toSession(response))
     },
@@ -451,29 +447,24 @@ export class FundingApi {
       params: { paymentMethod: FundingPaymentMethodInput; clientSecret?: string }
     ): Promise<FundingSession> => {
       const clientSecret = this.resolveSecret(sessionId, params.clientSecret)
-      const response = await withApiError(
-        async () =>
-          (
-            await this.fundingApi.setPaymentMethod({
-              sessionId,
-              setPaymentMethodRequest: {
-                clientSecret,
-                // The generator flattens the crypto|onramp request union onto a
-                // single shape; the SDK union is the source of truth.
-                paymentMethod: params.paymentMethod as unknown as SetPaymentMethodRequest['paymentMethod'],
-              },
-            })
-          ).data,
-        { context: 'funding.sessions.setPaymentMethod' }
+      const response = await call('funding.sessions.setPaymentMethod', () =>
+        this.fundingApi.setPaymentMethod({
+          sessionId,
+          setPaymentMethodRequest: {
+            clientSecret,
+            // The generator flattens the crypto|onramp request union onto a
+            // single shape; the SDK union is the source of truth.
+            paymentMethod: params.paymentMethod as unknown as SetPaymentMethodRequest['paymentMethod'],
+          },
+        })
       )
       return FundingApi.toSession(response)
     },
 
     get: async (sessionId: string, params?: { clientSecret?: string }): Promise<FundingSession> => {
       const clientSecret = this.resolveSecret(sessionId, params?.clientSecret)
-      const response = await withApiError(
-        async () => (await this.fundingApi.getFundingSession({ sessionId, clientSecret })).data,
-        { context: 'funding.sessions.get' }
+      const response = await call('funding.sessions.get', () =>
+        this.fundingApi.getFundingSession({ sessionId, clientSecret })
       )
       return FundingApi.toSession(response)
     },
@@ -512,17 +503,13 @@ export class FundingApi {
       params?: { clientSecret?: string; country?: string; angles?: OnrampAngle[] }
     ): Promise<ResolvedFundingMethods> => {
       const clientSecret = this.resolveSecret(sessionId, params?.clientSecret)
-      const response = await withApiError(
-        async () =>
-          (
-            await this.fundingApi.getFundingSessionMethods({
-              sessionId,
-              clientSecret,
-              country: params?.country,
-              angles: params?.angles?.join(','),
-            })
-          ).data,
-        { context: 'funding.sessions.methods' }
+      const response = await call('funding.sessions.methods', () =>
+        this.fundingApi.getFundingSessionMethods({
+          sessionId,
+          clientSecret,
+          country: params?.country,
+          angles: params?.angles?.join(','),
+        })
       )
       return {
         country: response.country ?? null,
@@ -548,22 +535,18 @@ export class FundingApi {
       }
     ): Promise<OnrampQuote> => {
       const clientSecret = this.resolveSecret(sessionId, params.clientSecret)
-      const response = await withApiError(
-        async () =>
-          (
-            await this.fundingApi.quoteFundingSession({
-              sessionId,
-              sessionQuoteRequest: {
-                clientSecret,
-                method: params.method,
-                sourceAmount: params.sourceAmount,
-                sourceCurrency: params.sourceCurrency,
-                country: params.country,
-                angles: params.angles,
-              },
-            })
-          ).data,
-        { context: 'funding.sessions.quote' }
+      const response = await call('funding.sessions.quote', () =>
+        this.fundingApi.quoteFundingSession({
+          sessionId,
+          sessionQuoteRequest: {
+            clientSecret,
+            method: params.method,
+            sourceAmount: params.sourceAmount,
+            sourceCurrency: params.sourceCurrency,
+            country: params.country,
+            angles: params.angles,
+          },
+        })
       )
       return response as OnrampQuote
     },
@@ -575,15 +558,11 @@ export class FundingApi {
      */
     checkout: async (sessionId: string, params?: { clientSecret?: string }): Promise<{ clientSecret: string }> => {
       const clientSecret = this.resolveSecret(sessionId, params?.clientSecret)
-      const response = await withApiError(
-        async () =>
-          (
-            await this.fundingApi.checkoutFundingOnrampSession({
-              sessionId,
-              checkoutFundingOnrampSessionRequest: { clientSecret },
-            })
-          ).data,
-        { context: 'funding.sessions.checkout' }
+      const response = await call('funding.sessions.checkout', () =>
+        this.fundingApi.checkoutFundingOnrampSession({
+          sessionId,
+          checkoutFundingOnrampSessionRequest: { clientSecret },
+        })
       )
       return response as { clientSecret: string }
     },
@@ -597,23 +576,18 @@ export class FundingApi {
    */
   public readonly verifications = {
     create: async (params: { channel: 'sms' | 'email'; destination: string }): Promise<OnrampVerificationStart> => {
-      const response = await withApiError(
-        async () => (await this.fundingApi.createOnrampVerification({ createOnrampVerificationRequest: params })).data,
-        { context: 'funding.verifications.create' }
+      const response = await call('funding.verifications.create', () =>
+        this.fundingApi.createOnrampVerification({ createOnrampVerificationRequest: params })
       )
       return response as OnrampVerificationStart
     },
 
     submit: async (verificationId: string, otpCode: string): Promise<OnrampVerificationRecord> => {
-      const response = await withApiError(
-        async () =>
-          (
-            await this.fundingApi.submitOnrampVerification({
-              verificationId,
-              submitOnrampVerificationRequest: { otpCode },
-            })
-          ).data,
-        { context: 'funding.verifications.submit' }
+      const response = await call('funding.verifications.submit', () =>
+        this.fundingApi.submitOnrampVerification({
+          verificationId,
+          submitOnrampVerificationRequest: { otpCode },
+        })
       )
       return response as OnrampVerificationRecord
     },
@@ -628,17 +602,14 @@ export class FundingApi {
    */
   public readonly embedded = {
     createAuthIntent: async (params: { email: string }): Promise<{ id: string }> => {
-      const response = await withApiError(
-        async () => (await this.fundingApi.createOnrampAuthIntent({ createOnrampAuthIntentRequest: params })).data,
-        { context: 'funding.embedded.createAuthIntent' }
+      const response = await call('funding.embedded.createAuthIntent', () =>
+        this.fundingApi.createOnrampAuthIntent({ createOnrampAuthIntentRequest: params })
       )
       return response as { id: string }
     },
 
     exchangeToken: async (intentId: string): Promise<void> => {
-      await withApiError(async () => (await this.fundingApi.exchangeOnrampAuthToken({ intentId })).data, {
-        context: 'funding.embedded.exchangeToken',
-      })
+      await call('funding.embedded.exchangeToken', () => this.fundingApi.exchangeOnrampAuthToken({ intentId }))
     },
 
     /**
@@ -647,15 +618,11 @@ export class FundingApi {
      * for what is outstanding.
      */
     identity: async (params: { authIntentId: string; customerRef: string }): Promise<OnrampIdentity> => {
-      const response = await withApiError(
-        async () =>
-          (
-            await this.fundingApi.getOnrampIdentity({
-              authIntentId: params.authIntentId,
-              customerRef: params.customerRef,
-            })
-          ).data,
-        { context: 'funding.embedded.identity' }
+      const response = await call('funding.embedded.identity', () =>
+        this.fundingApi.getOnrampIdentity({
+          authIntentId: params.authIntentId,
+          customerRef: params.customerRef,
+        })
       )
       return {
         // tsoa renders the nullable region as a literal 'null' enum member.
@@ -674,9 +641,7 @@ export class FundingApi {
       walletAddress?: string
       network?: string
     }): Promise<OnrampLimits> => {
-      const response = await withApiError(async () => (await this.fundingApi.getOnrampLimits(params)).data, {
-        context: 'funding.embedded.limits',
-      })
+      const response = await call('funding.embedded.limits', () => this.fundingApi.getOnrampLimits(params))
       return response as OnrampLimits
     },
   }
@@ -699,18 +664,14 @@ export class FundingApi {
     /** Angles this client can execute; omit for no restriction. */
     angles?: OnrampAngle[]
   }): Promise<ResolvedFundingMethods> => {
-    const response = await withApiError(
-      async () =>
-        (
-          await this.fundingApi.getFundingOnrampMethods({
-            targetChain: params.targetChain,
-            targetCurrency: params.targetCurrency,
-            country: params.country,
-            methods: params.methods?.join(','),
-            angles: params.angles?.join(','),
-          })
-        ).data,
-      { context: 'funding.methods' }
+    const response = await call('funding.methods', () =>
+      this.fundingApi.getFundingOnrampMethods({
+        targetChain: params.targetChain,
+        targetCurrency: params.targetCurrency,
+        country: params.country,
+        methods: params.methods?.join(','),
+        angles: params.angles?.join(','),
+      })
     )
     return {
       country: response.country ?? null,
@@ -725,9 +686,7 @@ export class FundingApi {
   public readonly walletPay = {
     /** The buyer's transaction limits at their current tier. Monetary values are in minor units (cents). */
     limits: async (params: { phoneNumber: string; method: WalletPayMethodId }): Promise<OnrampLimits> => {
-      const response = await withApiError(async () => (await this.fundingApi.getOnrampLimits(params)).data, {
-        context: 'funding.walletPay.limits',
-      })
+      const response = await call('funding.walletPay.limits', () => this.fundingApi.getOnrampLimits(params))
       return response as OnrampLimits
     },
 
@@ -740,9 +699,8 @@ export class FundingApi {
       phoneNumber: string
       method: WalletPayMethodId
     }): Promise<OnrampLimitUpgrade> => {
-      const response = await withApiError(
-        async () => (await this.fundingApi.startOnrampLimitUpgrade({ startOnrampLimitUpgradeRequest: params })).data,
-        { context: 'funding.walletPay.startLimitUpgrade' }
+      const response = await call('funding.walletPay.startLimitUpgrade', () =>
+        this.fundingApi.startOnrampLimitUpgrade({ startOnrampLimitUpgradeRequest: params })
       )
       return response as OnrampLimitUpgrade
     },
@@ -786,19 +744,15 @@ export class FundingApi {
    */
   public readonly payLink = async (params: PayLinkParams): Promise<string> => {
     const clientSecret = this.resolveSecret(params.sessionId, params.clientSecret)
-    const response = await withApiError(
-      async () =>
-        (
-          await this.fundingApi.createPayLink({
-            payLinkRequest: {
-              sessionId: params.sessionId,
-              clientSecret,
-              amount: params.amount,
-              asset: params.asset,
-            },
-          })
-        ).data,
-      { context: 'funding.payLink' }
+    const response = await call('funding.payLink', () =>
+      this.fundingApi.createPayLink({
+        payLinkRequest: {
+          sessionId: params.sessionId,
+          clientSecret,
+          amount: params.amount,
+          asset: params.asset,
+        },
+      })
     )
     return response.url
   }
@@ -808,12 +762,7 @@ export class FundingApi {
    * of the provider's supported routes, for building the source picker.
    */
   public readonly chains = async (params?: { livemode?: boolean }): Promise<FundingChain[]> => {
-    const response = await withApiError(
-      async () => (await this.fundingApi.listChains({ livemode: params?.livemode })).data,
-      {
-        context: 'funding.chains',
-      }
-    )
+    const response = await call('funding.chains', () => this.fundingApi.listChains({ livemode: params?.livemode }))
     return response.chains
   }
 }

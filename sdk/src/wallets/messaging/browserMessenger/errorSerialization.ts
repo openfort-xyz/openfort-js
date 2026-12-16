@@ -2,16 +2,6 @@ import PenpalError from './PenpalError'
 import type { SerializedError } from './types'
 
 /**
- * Converts an error object into a plain object.
- */
-export const serializeError = (error: Error): SerializedError => ({
-  name: error.name,
-  message: error.message,
-  stack: error.stack,
-  penpalCode: error instanceof PenpalError ? error.code : undefined,
-})
-
-/**
  * Converts a plain object into an error object.
  */
 export const deserializeError = ({ name, message, stack, penpalCode }: SerializedError): Error => {

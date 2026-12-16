@@ -1,84 +1,25 @@
 import { Openfort, OpenfortError, type OpenfortSDKConfiguration } from '@openfort/openfort-js'
-import { ethers } from 'ethers'
 
-const keyFunctionName = 'fxName'
-const keyRequestId = 'requestId'
-const keyData = 'data'
-
-const OPENFORT_FUNCTIONS = {
-  init: 'init',
-  logout: 'logout',
-  getEthereumProvider: 'getEthereumProvider',
-  configureEmbeddedWallet: 'configureEmbeddedWallet',
-  createEmbeddedWallet: 'createEmbeddedWallet',
-  recoverEmbeddedWallet: 'recoverEmbeddedWallet',
-  listWallets: 'listWallets',
-  getWallet: 'getWallet',
-  logInWithEmailPassword: 'logInWithEmailPassword',
-  signUpWithEmailPassword: 'signUpWithEmailPassword',
-  signUpGuest: 'signUpGuest',
-  requestEmailVerification: 'requestEmailVerification',
-  resetPassword: 'resetPassword',
-  requestResetPassword: 'requestResetPassword',
-  verifyEmail: 'verifyEmail',
-  initOAuth: 'initOAuth',
-  initLinkOAuth: 'initLinkOAuth',
-  unlinkOAuth: 'unlinkOAuth',
-  initSiwe: 'initSiwe',
-  loginWithSiwe: 'loginWithSiwe',
-  initLinkSiwe: 'initLinkSiwe',
-  linkWithSiwe: 'linkWithSiwe',
-  unlinkWallet: 'unlinkWallet',
-  storeCredentials: 'storeCredentials',
-  sendSignatureTransactionIntentRequest: 'sendSignatureTransactionIntentRequest',
-  signMessage: 'signMessage',
-  signTypedData: 'signTypedData',
-  getEmbeddedState: 'getEmbeddedState',
-  getAccessToken: 'getAccessToken',
-  getUser: 'getUser',
-  validateAndRefreshToken: 'validateAndRefreshToken',
-  setThirdPartyToken: 'setThirdPartyToken',
-  // New auth methods
-  logInWithIdToken: 'logInWithIdToken',
-  requestEmailOtp: 'requestEmailOtp',
-  logInWithEmailOtp: 'logInWithEmailOtp',
-  verifyEmailOtp: 'verifyEmailOtp',
-  requestPhoneOtp: 'requestPhoneOtp',
-  logInWithPhoneOtp: 'logInWithPhoneOtp',
-  linkPhoneOtp: 'linkPhoneOtp',
-  addEmail: 'addEmail',
-}
-
-// To notify game engine that this file is loaded
-const initRequest = 'init'
-const initRequestId = '1'
-
-// Used for pending setThirdPartyToken requests
-const pending: Record<string, { resolve: (token: string) => void; reject: (error: any) => void }> = {}
-
-let openfortClient: Openfort
+const pending = new Map<string, (token: string) => void>()
+let client: Openfort
 
 declare global {
   interface Window {
     callFunction: (jsonData: string) => void
     requestAccessToken: () => Promise<string>
     onAccessTokenReceived: (requestId: string, token: string) => void
-    ue: any
-    // eslint-disable-next-line @typescript-eslint/naming-convention
-    Unity: any
-    unityWebView: any
+    ue?: { jsconnector?: { sendtogame(message: string): void } }
+    Unity?: { call(message: string): void }
+    unityWebView?: { sendMessage(object: string, message: string): void }
   }
 }
 
-// eslint-disable-next-line @typescript-eslint/naming-convention
 declare function blu_event(event: string, data: string): void
-// eslint-disable-next-line @typescript-eslint/naming-convention
 declare function UnityPostMessage(message: string): void
 
 const callbackToGame = (data: object) => {
   const message = JSON.stringify(data)
-  console.log(`callbackToGame: ${message}`)
-  console.log(message)
+
   if (typeof window.ue !== 'undefined') {
     if (typeof window.ue.jsconnector === 'undefined') {
       console.error('Unreal JSConnector not defined')
@@ -99,650 +40,154 @@ const callbackToGame = (data: object) => {
 }
 
 window.requestAccessToken = () =>
-  new Promise((resolve, reject) => {
+  new Promise((resolve) => {
     const requestId = Date.now() + Math.random()
-    pending[requestId] = { resolve, reject }
-
-    callbackToGame({
-      responseFor: OPENFORT_FUNCTIONS.setThirdPartyToken,
-      requestId,
-      success: true,
-    })
+    pending.set(String(requestId), resolve)
+    callbackToGame({ responseFor: 'setThirdPartyToken', requestId, success: true })
   })
 
 window.onAccessTokenReceived = (requestId, token) => {
-  if (pending[requestId]) {
-    pending[requestId].resolve(token)
-    delete pending[requestId]
-  }
+  const id = String(requestId)
+  pending.get(id)?.(token)
+  pending.delete(id)
 }
 
-window.callFunction = async (jsonData: string) => {
-  // eslint-disable-line no-unused-vars
-  console.log(`Call function ${jsonData}`)
-
-  let fxName = null
-  let requestId = null
-
-  try {
-    const json = JSON.parse(jsonData)
-    fxName = json[keyFunctionName]
-    requestId = json[keyRequestId]
-    const data = json[keyData]
-
-    switch (fxName) {
-      case OPENFORT_FUNCTIONS.init: {
-        const request = JSON.parse(data)
-        if (!openfortClient) {
-          const configuration: OpenfortSDKConfiguration = {
-            baseConfiguration: {
-              publishableKey: request.publishableKey,
-              nativeAppIdentifier: request.nativeAppIdentifier,
-            },
-            shieldConfiguration: request.shieldPublishableKey
-              ? {
-                  shieldPublishableKey: request.shieldPublishableKey,
-                  debug: request.shieldDebug ?? false,
-                }
-              : undefined,
-            thirdPartyAuth: request.thirdPartyAuth?.provider
-              ? {
-                  provider: request.thirdPartyAuth.provider,
-                  getAccessToken: async () => await window.requestAccessToken(),
-                }
-              : undefined,
-            overrides: {
-              backendUrl: request?.backendUrl ?? 'https://api.openfort.io',
-              iframeUrl: request?.iframeUrl,
-              shieldUrl: request?.shieldUrl ?? 'https://shield.openfort.io',
-            },
-          }
-          openfortClient = new Openfort(configuration)
-          console.log('Openfort client initialized')
+function init(request: Record<string, any>): undefined {
+  if (client) return
+  const configuration: OpenfortSDKConfiguration = {
+    baseConfiguration: {
+      publishableKey: request.publishableKey,
+      nativeAppIdentifier: request.nativeAppIdentifier,
+    },
+    shieldConfiguration: request.shieldPublishableKey
+      ? {
+          shieldPublishableKey: request.shieldPublishableKey,
+          debug: request.shieldDebug ?? false,
         }
+      : undefined,
+    thirdPartyAuth: request.thirdPartyAuth?.provider
+      ? {
+          provider: request.thirdPartyAuth.provider,
+          getAccessToken: () => window.requestAccessToken(),
+        }
+      : undefined,
+    overrides: {
+      backendUrl: request?.backendUrl ?? 'https://api.openfort.io',
+      iframeUrl: request?.iframeUrl,
+      shieldUrl: request?.shieldUrl ?? 'https://shield.openfort.io',
+    },
+  }
+  client = new Openfort(configuration)
+}
 
-        ethers.Wallet.createRandom()
+type Command = (data: string) => object | undefined | Promise<object>
 
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-        })
+// Commands with no arguments can arrive without a JSON payload.
+function withData(run: (request: Record<string, any>) => ReturnType<Command>): Command {
+  return (data) => run(JSON.parse(data))
+}
+const result = async (value: Promise<unknown>) => ({ result: await value })
+const done = async (value: Promise<unknown>) => {
+  await value
+  return {}
+}
 
-        break
-      }
-      case OPENFORT_FUNCTIONS.initOAuth: {
-        const request = JSON.parse(data)
-        const initOAuthResponse = await openfortClient.auth.initOAuth({
-          provider: request.provider,
-          redirectTo: request.redirectTo,
-          options: request.options,
-        })
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-          result: initOAuthResponse,
-        })
+const commands: Record<string, Command> = {
+  init: withData(init),
+  initOAuth: withData(({ provider, redirectTo, options }) =>
+    result(client.auth.initOAuth({ provider, redirectTo, options }))
+  ),
+  logout: () => done(client.auth.logout()),
+  initLinkOAuth: withData(({ provider, redirectTo, options }) =>
+    result(client.auth.initLinkOAuth({ provider, redirectTo, options }))
+  ),
+  unlinkOAuth: withData(({ provider }) => client.auth.unlinkOAuth({ provider })),
+  initSiwe: withData(({ address }) => client.auth.initSiwe({ address })),
+  loginWithSiwe: withData(({ signature, message, walletClientType, connectorType, address }) =>
+    client.auth.loginWithSiwe({ signature, message, walletClientType, connectorType, address })
+  ),
+  initLinkSiwe: withData(({ address }) => client.auth.initLinkSiwe({ address })),
+  linkWithSiwe: withData(({ signature, message, walletClientType, connectorType, address, chainId }) =>
+    client.auth.linkWithSiwe({ signature, message, walletClientType, connectorType, address, chainId })
+  ),
+  unlinkWallet: withData(({ address, chainId }) => client.auth.unlinkWallet({ address, chainId })),
+  storeCredentials: withData(({ token, userId }) => done(client.auth.storeCredentials({ token, userId }))),
+  sendSignatureTransactionIntentRequest: withData((request) =>
+    client.proxy.sendTransactionSignatureRequest(
+      request.transactionId ?? request.transactionIntentId,
+      request.hash ?? request.userOperationHash,
+      request.signature,
+      request.optimistic
+    )
+  ),
+  signMessage: withData((request) => result(client.embeddedWallet.signMessage(request.message, request.options))),
+  signTypedData: withData((request) =>
+    result(client.embeddedWallet.signTypedData(request.domain, request.types, request.value))
+  ),
+  getEmbeddedState: () => result(client.embeddedWallet.getEmbeddedState()),
+  validateAndRefreshToken: withData((request) => done(client.validateAndRefreshToken(request.forceRefresh))),
+  createEmbeddedWallet: withData(({ chainType, accountType, recoveryParams, chainId }) =>
+    client.embeddedWallet.create({ chainType, accountType, recoveryParams, chainId })
+  ),
+  recoverEmbeddedWallet: withData((request) =>
+    client.embeddedWallet.recover({
+      account: request.account ?? request.accountAddress,
+      recoveryParams: request.recoveryParams,
+    })
+  ),
+  getWallet: () => client.embeddedWallet.get(),
+  listWallets: withData((request) => client.embeddedWallet.list({ ...request })),
+  configureEmbeddedWallet: withData(({ chainId, recoveryParams, accountType, chainType }) =>
+    client.embeddedWallet.configure({ chainId, recoveryParams, accountType, chainType })
+  ),
+  requestResetPassword: withData(({ email, redirectUrl }) =>
+    done(client.auth.requestResetPassword({ email, redirectUrl }))
+  ),
+  resetPassword: withData(({ password, token }) => done(client.auth.resetPassword({ password, token }))),
+  requestEmailVerification: withData(({ email, redirectUrl }) =>
+    done(client.auth.requestEmailVerification({ email, redirectUrl }))
+  ),
+  verifyEmail: withData(({ token, callbackURL }) => done(client.auth.verifyEmail({ token, callbackURL }))),
+  logInWithEmailPassword: withData(({ email, password }) => client.auth.logInWithEmailPassword({ email, password })),
+  signUpGuest: () => client.auth.signUpGuest(),
+  signUpWithEmailPassword: withData(({ email, password, name, callbackURL }) =>
+    client.auth.signUpWithEmailPassword({ email, password, name, callbackURL })
+  ),
+  logInWithIdToken: withData(({ provider, token }) => client.auth.logInWithIdToken({ provider, token })),
+  requestEmailOtp: withData(({ email }) => done(client.auth.requestEmailOtp({ email }))),
+  logInWithEmailOtp: withData(({ email, otp }) => client.auth.logInWithEmailOtp({ email, otp })),
+  verifyEmailOtp: withData(({ email, otp }) => done(client.auth.verifyEmailOtp({ email, otp }))),
+  requestPhoneOtp: withData(({ phoneNumber }) => done(client.auth.requestPhoneOtp({ phoneNumber }))),
+  logInWithPhoneOtp: withData(({ phoneNumber, otp }) => client.auth.logInWithPhoneOtp({ phoneNumber, otp })),
+  linkPhoneOtp: withData(({ phoneNumber, otp }) => client.auth.linkPhoneOtp({ phoneNumber, otp })),
+  addEmail: withData(({ email, callbackURL }) => client.auth.addEmail({ email, callbackURL })),
+  getAccessToken: () => result(client.getAccessToken()),
+  getUser: () => client.user.get(),
+  getEthereumProvider: () => client.embeddedWallet.getEthereumProvider(),
+}
 
-        break
-      }
-      case OPENFORT_FUNCTIONS.logout: {
-        await openfortClient.auth.logout()
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.initLinkOAuth: {
-        const request = JSON.parse(data)
-        const initAuthResponse = await openfortClient.auth.initLinkOAuth({
-          provider: request.provider,
-          redirectTo: request.redirectTo,
-          options: request.options,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-          result: initAuthResponse,
-        })
-
-        break
-      }
-      case OPENFORT_FUNCTIONS.unlinkOAuth: {
-        const request = JSON.parse(data)
-        const result = await openfortClient.auth.unlinkOAuth({
-          provider: request.provider,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-          ...result,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.initSiwe: {
-        const request = JSON.parse(data)
-        const initResponse = await openfortClient.auth.initSiwe({
-          address: request.address,
-        })
-
-        callbackToGame({
-          ...{
-            responseFor: fxName,
-            requestId,
-            success: true,
-          },
-          ...initResponse,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.loginWithSiwe: {
-        const request = JSON.parse(data)
-        const authResponse = await openfortClient.auth.loginWithSiwe({
-          signature: request.signature,
-          message: request.message,
-          walletClientType: request.walletClientType,
-          connectorType: request.connectorType,
-          address: request.address,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-          ...authResponse,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.initLinkSiwe: {
-        const request = JSON.parse(data)
-        const result = await openfortClient.auth.initLinkSiwe({
-          address: request.address,
-        })
-
-        callbackToGame({
-          ...result,
-          responseFor: fxName,
-          requestId,
-          success: true,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.linkWithSiwe: {
-        const request = JSON.parse(data)
-        const result = await openfortClient.auth.linkWithSiwe({
-          signature: request.signature,
-          message: request.message,
-          walletClientType: request.walletClientType,
-          connectorType: request.connectorType,
-          address: request.address,
-          chainId: request.chainId,
-        })
-
-        callbackToGame({
-          ...result,
-          responseFor: fxName,
-          requestId,
-          success: true,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.unlinkWallet: {
-        const request = JSON.parse(data)
-        const result = await openfortClient.auth.unlinkWallet({
-          address: request.address,
-          chainId: request.chainId,
-        })
-
-        callbackToGame({
-          ...result,
-          responseFor: fxName,
-          requestId,
-          success: true,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.storeCredentials: {
-        const request = JSON.parse(data)
-        await openfortClient.auth.storeCredentials({
-          token: request.token,
-          userId: request.userId,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.sendSignatureTransactionIntentRequest: {
-        const request = JSON.parse(data)
-        // Game SDKs still send the v1 key names; the proxy submits to /v2/transactions either way.
-        const transactionResponse = await openfortClient.proxy.sendTransactionSignatureRequest(
-          request.transactionId ?? request.transactionIntentId,
-          request.hash ?? request.userOperationHash,
-          request.signature,
-          request.optimistic
-        )
-
-        callbackToGame({
-          ...{
-            responseFor: fxName,
-            requestId,
-            success: true,
-          },
-          ...transactionResponse,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.signMessage: {
-        const request = JSON.parse(data)
-        const signature = await openfortClient.embeddedWallet.signMessage(request.message, request.options)
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-          result: signature,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.signTypedData: {
-        const request = JSON.parse(data)
-        const signature = await openfortClient.embeddedWallet.signTypedData(
-          request.domain,
-          request.types,
-          request.value
-        )
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-          result: signature,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.getEmbeddedState: {
-        const embeddedState = await openfortClient.embeddedWallet.getEmbeddedState()
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-          result: embeddedState,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.validateAndRefreshToken: {
-        const request = JSON.parse(data)
-        await openfortClient.validateAndRefreshToken(request.forceRefresh)
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.createEmbeddedWallet: {
-        const request = JSON.parse(data)
-        const account = await openfortClient.embeddedWallet.create({
-          chainType: request.chainType,
-          accountType: request.accountType,
-          recoveryParams: request.recoveryParams,
-          chainId: request.chainId,
-        })
-
-        callbackToGame({
-          ...{
-            responseFor: fxName,
-            requestId,
-            success: true,
-          },
-          ...account,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.recoverEmbeddedWallet: {
-        const request = JSON.parse(data)
-        const account = await openfortClient.embeddedWallet.recover({
-          account: request.account ?? request.accountAddress,
-          recoveryParams: request.recoveryParams,
-        })
-
-        callbackToGame({
-          ...{
-            responseFor: fxName,
-            requestId,
-            success: true,
-          },
-          ...account,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.getWallet: {
-        const wallet = await openfortClient.embeddedWallet.get()
-
-        callbackToGame({
-          ...{
-            responseFor: fxName,
-            requestId,
-            success: true,
-          },
-          ...wallet,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.listWallets: {
-        const request = JSON.parse(data)
-        const wallets = await openfortClient.embeddedWallet.list({
-          ...request,
-        })
-
-        callbackToGame({
-          ...{
-            responseFor: fxName,
-            requestId,
-            success: true,
-          },
-          ...wallets,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.configureEmbeddedWallet: {
-        const request = JSON.parse(data)
-        const account = await openfortClient.embeddedWallet.configure({
-          chainId: request.chainId,
-          recoveryParams: request.recoveryParams,
-          accountType: request.accountType,
-          chainType: request.chainType,
-        })
-
-        callbackToGame({
-          ...{
-            responseFor: fxName,
-            requestId,
-            success: true,
-          },
-          ...account,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.requestResetPassword: {
-        const request = JSON.parse(data)
-        await openfortClient.auth.requestResetPassword({
-          email: request.email,
-          redirectUrl: request.redirectUrl,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.resetPassword: {
-        const request = JSON.parse(data)
-        await openfortClient.auth.resetPassword({
-          password: request.password,
-          token: request.token,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.requestEmailVerification: {
-        const request = JSON.parse(data)
-        await openfortClient.auth.requestEmailVerification({
-          email: request.email,
-          redirectUrl: request.redirectUrl,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.verifyEmail: {
-        const request = JSON.parse(data)
-        await openfortClient.auth.verifyEmail({
-          token: request.token,
-          callbackURL: request.callbackURL,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.logInWithEmailPassword: {
-        const request = JSON.parse(data)
-        const userInfo = await openfortClient.auth.logInWithEmailPassword({
-          email: request.email,
-          password: request.password,
-        })
-
-        callbackToGame({
-          ...{
-            responseFor: fxName,
-            requestId,
-            success: true,
-          },
-          ...userInfo,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.signUpGuest: {
-        const userInfo = await openfortClient.auth.signUpGuest()
-
-        callbackToGame({
-          ...{
-            responseFor: fxName,
-            requestId,
-            success: true,
-          },
-          ...userInfo,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.signUpWithEmailPassword: {
-        const request = JSON.parse(data)
-        const userInfo = await openfortClient.auth.signUpWithEmailPassword({
-          email: request.email,
-          password: request.password,
-          name: request.name,
-          callbackURL: request.callbackURL,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-          ...userInfo,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.logInWithIdToken: {
-        const request = JSON.parse(data)
-        const authResponse = await openfortClient.auth.logInWithIdToken({
-          provider: request.provider,
-          token: request.token,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-          ...authResponse,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.requestEmailOtp: {
-        const request = JSON.parse(data)
-        await openfortClient.auth.requestEmailOtp({
-          email: request.email,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.logInWithEmailOtp: {
-        const request = JSON.parse(data)
-        const authResponse = await openfortClient.auth.logInWithEmailOtp({
-          email: request.email,
-          otp: request.otp,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-          ...authResponse,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.verifyEmailOtp: {
-        const request = JSON.parse(data)
-        await openfortClient.auth.verifyEmailOtp({
-          email: request.email,
-          otp: request.otp,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.requestPhoneOtp: {
-        const request = JSON.parse(data)
-        await openfortClient.auth.requestPhoneOtp({
-          phoneNumber: request.phoneNumber,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.logInWithPhoneOtp: {
-        const request = JSON.parse(data)
-        const authResponse = await openfortClient.auth.logInWithPhoneOtp({
-          phoneNumber: request.phoneNumber,
-          otp: request.otp,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-          ...authResponse,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.linkPhoneOtp: {
-        const request = JSON.parse(data)
-        const authResponse = await openfortClient.auth.linkPhoneOtp({
-          phoneNumber: request.phoneNumber,
-          otp: request.otp,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-          ...authResponse,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.addEmail: {
-        const request = JSON.parse(data)
-        const result = await openfortClient.auth.addEmail({
-          email: request.email,
-          callbackURL: request.callbackURL,
-        })
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-          ...result,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.getAccessToken: {
-        const accessToken = await openfortClient.getAccessToken()
-
-        callbackToGame({
-          responseFor: fxName,
-          requestId,
-          success: true,
-          result: accessToken,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.getUser: {
-        const userProfile = await openfortClient.user.get()
-
-        callbackToGame({
-          ...{
-            responseFor: fxName,
-            requestId,
-            success: true,
-          },
-          ...userProfile,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.getEthereumProvider: {
-        const evmProvider = await openfortClient.embeddedWallet.getEthereumProvider()
-
-        callbackToGame({
-          ...{
-            responseFor: fxName,
-            requestId,
-            success: true,
-          },
-          ...evmProvider,
-        })
-        break
-      }
-      case OPENFORT_FUNCTIONS.setThirdPartyToken: {
-        const request = JSON.parse(data)
-
-        window.onAccessTokenReceived(requestId, request.token)
-        break
-      }
-      default:
-        break
+window.callFunction = async (jsonData) => {
+  let responseFor = null
+  let requestId = null
+  try {
+    const message = JSON.parse(jsonData)
+    responseFor = message.fxName
+    requestId = message.requestId
+    if (responseFor === 'setThirdPartyToken') {
+      window.onAccessTokenReceived(requestId, JSON.parse(message.data).token)
+      return
+    }
+    if (typeof responseFor !== 'string' || !Object.hasOwn(commands, responseFor)) return
+    const reply = await commands[responseFor](message.data)
+    const envelope = { responseFor, requestId, success: true }
+    if (responseFor === 'initLinkSiwe' || responseFor === 'linkWithSiwe' || responseFor === 'unlinkWallet') {
+      callbackToGame({ ...reply, ...envelope })
+    } else {
+      callbackToGame({ ...envelope, ...reply })
     }
   } catch (error: any) {
-    console.log(error)
     callbackToGame({
-      responseFor: fxName,
+      responseFor,
       requestId,
       success: false,
       error: error.message,
@@ -751,24 +196,6 @@ window.callFunction = async (jsonData: string) => {
   }
 }
 
-function onLoadHandler() {
-  // File loaded
-  // This is to prevent callFunction not defined error in Unity
-  callbackToGame({
-    responseFor: initRequest,
-    requestId: initRequestId,
-    success: true,
-  })
-}
-
-console.log('index.ts loaded')
-
-function winLoad(callback: () => void) {
-  if (document.readyState === 'complete') {
-    callback()
-  } else {
-    window.addEventListener('load', callback)
-  }
-}
-
-winLoad(onLoadHandler)
+const loaded = () => callbackToGame({ responseFor: 'init', requestId: '1', success: true })
+if (document.readyState === 'complete') loaded()
+else window.addEventListener('load', loaded)

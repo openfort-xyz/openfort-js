@@ -1,3 +1,4 @@
+import type { AccountV2Response } from '@openfort/openapi-clients/dist/backend'
 import { type IStorage, StorageKeys } from '../../storage/istorage'
 import {
   type AccountTypeEnum,
@@ -26,29 +27,17 @@ export class Account implements EmbeddedAccount {
   }
 
   public readonly id: string
-
   public readonly chainType: ChainTypeEnum
-
   public readonly address: string
-
   public readonly accountType: AccountTypeEnum
-
   public readonly chainId?: number
-
   public readonly ownerAddress?: string
-
   public readonly factoryAddress?: string
-
   public readonly implementationAddress?: string
-
   public readonly salt?: string
-
   public readonly createdAt?: number
-
   public readonly implementationType?: string
-
   public readonly recoveryMethod?: RecoveryMethod
-
   public readonly recoveryMethodDetails?: RecoveryMethodDetails
 
   // legacy field for backward compatibility
@@ -83,7 +72,6 @@ export class Account implements EmbeddedAccount {
       case 'project':
       case RecoveryMethod.AUTOMATIC:
         return RecoveryMethod.AUTOMATIC
-      case 'passkey':
       case RecoveryMethod.PASSKEY:
         return RecoveryMethod.PASSKEY
       default:
@@ -101,5 +89,24 @@ export class Account implements EmbeddedAccount {
     } catch {
       return null
     }
+  }
+}
+
+export function embeddedAccount(account: AccountV2Response): EmbeddedAccount & { active?: boolean } {
+  return {
+    chainType: account.chainType as ChainTypeEnum,
+    id: account.id,
+    address: account.address,
+    active: account.smartAccount?.active,
+    ownerAddress: account.ownerAddress,
+    factoryAddress: account.smartAccount?.factoryAddress,
+    salt: account.smartAccount?.salt,
+    accountType: account.accountType as AccountTypeEnum,
+    implementationAddress: account.smartAccount?.implementationAddress,
+    createdAt: account.createdAt,
+    implementationType: account.smartAccount?.implementationType,
+    chainId: account.chainId,
+    recoveryMethod: Account.parseRecoveryMethod(account.recoveryMethod),
+    recoveryMethodDetails: account.recoveryMethodDetails,
   }
 }

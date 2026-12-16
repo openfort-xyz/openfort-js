@@ -1,14 +1,7 @@
 import type { SDKConfiguration } from '../core/config/config'
-import { Account } from '../core/configuration/account'
 import { Authentication } from '../core/configuration/authentication'
 import { OPENFORT_AUTH_ERROR_CODES } from '../core/errors/authErrorCodes'
-import {
-  ConfigurationError,
-  OpenfortError,
-  RecoveryError,
-  SessionError,
-  SignerError,
-} from '../core/errors/openfortError'
+import { OpenfortError, RecoveryError, SessionError, SignerError } from '../core/errors/openfortError'
 import { sentry } from '../core/errors/sentry'
 import { type IStorage, StorageKeys } from '../storage/istorage'
 import type {
@@ -22,58 +15,10 @@ import { randomUUID } from '../utils/crypto'
 import { debugLog } from '../utils/debug'
 import { ReactNativeMessenger } from './messaging'
 import { CallOptions, type Connection, connect, type Messenger, PenpalError } from './messaging/browserMessenger'
-import {
-  type CreateRequest,
-  type CreateResponse,
-  Event,
-  ExportPrivateKeyRequest,
-  type ExportPrivateKeyResponse,
-  GetCurrentDeviceRequest,
-  type GetCurrentDeviceResponse,
-  type IframeAuthentication,
-  type ImportRequest,
-  type ImportResponse,
-  INCORRECT_PASSKEY_ERROR,
-  INCORRECT_USER_ENTROPY_ERROR,
-  isErrorResponse,
-  type LogoutResponse,
-  MISSING_PASSKEY_ERROR,
-  MISSING_PROJECT_ENTROPY_ERROR,
-  MISSING_USER_ENTROPY_ERROR,
-  NOT_CONFIGURED_ERROR,
-  OTP_REQUIRED_ERROR,
-  type PasskeyDetails,
-  type RecoverRequest,
-  type RecoverResponse,
-  type RequestConfiguration,
-  SetRecoveryMethodRequest,
-  type SetRecoveryMethodResponse,
-  ShieldAuthType,
-  SignRequest,
-  type SignResponse,
-  SwitchChainRequest,
-  type SwitchChainResponse,
-  UpdateAuthenticationRequest,
-  type UpdateAuthenticationResponse,
-} from './types'
+import type { AccountRequest, IframeRequests, IframeResponses, RequestConfiguration } from './types'
 
-interface IframeConfiguration {
-  thirdPartyTokenType: string | null
-  thirdPartyProvider: string | null
-  accessToken: string | null
-  playerID: string | null
-  recovery: IframeAuthentication | null
-  chainId: number | null
-  password: string | null
-  passkey: PasskeyDetails | null
-}
-
-export interface SignerConfigureRequest {
-  chainId?: number
-  entropy?: EntropyResponse
-  accountType: AccountTypeEnum
-  chainType: ChainTypeEnum
-  getPasskeyKeyFn: (id: string) => Promise<string> // Returns base64url-encoded key material
+export interface SignerConfigureRequest extends SignerCreateRequest {
+  getPasskeyKeyFn: (id: string) => Promise<string>
 }
 
 export interface SignerCreateRequest {
@@ -83,12 +28,8 @@ export interface SignerCreateRequest {
   entropy?: EntropyResponse
 }
 
-export interface SignerImportRequest {
+export interface SignerImportRequest extends SignerCreateRequest {
   privateKey: string
-  accountType: AccountTypeEnum
-  chainType: ChainTypeEnum
-  chainId?: number
-  entropy?: EntropyResponse
 }
 
 export interface SignerRecoverRequest {
@@ -96,22 +37,9 @@ export interface SignerRecoverRequest {
   entropy?: EntropyResponse
 }
 
-interface IframeAPI {
-  create(request: CreateRequest, options?: CallOptions): Promise<CreateResponse>
-  import(request: ImportRequest, options?: CallOptions): Promise<ImportResponse>
-  recover(request: RecoverRequest, options?: CallOptions): Promise<RecoverResponse>
-  sign(request: SignRequest, options?: CallOptions): Promise<SignResponse>
-  switchChain(request: SwitchChainRequest, options?: CallOptions): Promise<SwitchChainResponse>
-  updateAuthentication(
-    request: UpdateAuthenticationRequest,
-    options?: CallOptions
-  ): Promise<UpdateAuthenticationResponse>
-  logout(request: any, options?: CallOptions): Promise<LogoutResponse>
-  export(request: ExportPrivateKeyRequest, options?: CallOptions): Promise<ExportPrivateKeyResponse>
-  setRecoveryMethod(request: SetRecoveryMethodRequest, options?: CallOptions): Promise<SetRecoveryMethodResponse>
-  getCurrentDevice(request: GetCurrentDeviceRequest, options?: CallOptions): Promise<GetCurrentDeviceResponse>
-  // Index signature to satisfy Iframe's Methods constraint
-  [key: string]: (...args: any[]) => Promise<any>
+type Method = keyof IframeRequests
+type IframeAPI = {
+  [K in Method]: (request: IframeRequests[K], options?: CallOptions) => Promise<IframeResponses[K]>
 }
 
 // Re-export error classes for backward compatibility
@@ -228,40 +156,29 @@ export class IframeSignEmptyResponseError extends SignerError {
   }
 }
 
-/**
- * Default timeout for `remote.sign()` calls. 90s is deliberately generous —
- * the signer may be waiting on a biometric prompt (passkey, hardware key)
- * which a user can take 30-60s to complete. A short timeout (e.g. the 10s
- * connect timeout) would produce false positives on legitimately slow
- * passkey flows.
- */
-const DEFAULT_SIGN_TIMEOUT_MS = 90_000
+// A timeout only bounds the wait. The iframe can still complete a mutation.
+const MUTATION_TIMEOUT_MS = 120_000
+const timeouts: Record<Method, number> = {
+  create: MUTATION_TIMEOUT_MS,
+  import: MUTATION_TIMEOUT_MS,
+  recover: MUTATION_TIMEOUT_MS,
+  switchChain: MUTATION_TIMEOUT_MS,
+  export: MUTATION_TIMEOUT_MS,
+  setRecoveryMethod: MUTATION_TIMEOUT_MS,
+  sign: 90_000, // Includes the biometric prompt.
+  getCurrentDevice: 30_000,
+  logout: 10_000,
+}
 
-/**
- * Timeout for mutation-class RPCs (create/import/recover/setRecoveryMethod/
- * export/switchChain). These run the longest iframe-side flows — Shield
- * fetches plus backend round-trips (child-side switchChain creates a new
- * smart account, not just a lookup) — so the budget is deliberately the most
- * generous.
- *
- * Note: a timeout does NOT cancel the child-side operation. The embed has no
- * timeout of its own, so it may still complete the mutation (and persist
- * state) after the parent gave up; retrying create/recover after a timeout
- * can therefore conflict with server-side state from the abandoned attempt.
- */
-const RECOVERY_RPC_TIMEOUT_MS = 120_000
-
-/**
- * Timeout for query-class RPCs (getCurrentDevice/updateAuthentication).
- * These are single backend round-trips at most.
- */
-const QUERY_RPC_TIMEOUT_MS = 30_000
-
-/**
- * Timeout for the logout RPC. Logout is best-effort cleanup — a frozen iframe
- * must not stall the logout flow, so this budget is the tightest.
- */
-const LOGOUT_RPC_TIMEOUT_MS = 10_000
+const iframeErrors = new Map<string, { error: new () => OpenfortError; clearAccount: boolean }>([
+  ['not-configured-error', { error: NotConfiguredError, clearAccount: true }],
+  ['missing-user-entropy-error', { error: MissingRecoveryPasswordError, clearAccount: true }],
+  ['missing-project-entropy-error', { error: MissingProjectEntropyError, clearAccount: true }],
+  ['incorrect-user-entropy-error', { error: WrongRecoveryPasswordError, clearAccount: false }],
+  ['missing-passkey-error', { error: MissingRecoveryPasswordError, clearAccount: true }],
+  ['incorrect-passkey-error', { error: WrongPasskeyError, clearAccount: false }],
+  ['otp-required-error', { error: OTPRequiredError, clearAccount: false }],
+])
 
 /**
  * Thrown when the consumer calls `destroy()` on an `IframeManager` before its
@@ -306,27 +223,6 @@ export class IframeHandshakeTimeoutError extends OpenfortError {
  */
 const HANDSHAKE_TIMEOUT_MS = 10_000
 
-/**
- * Best-effort write of the iframe version diagnostic. `typeof sessionStorage`
- * doesn't protect against environments where *accessing* storage throws
- * (sandboxed documents, storage-partitioned or cookie-blocked contexts raise
- * SecurityError). A diagnostic write must never fail an operation that
- * already succeeded, so swallow any storage error.
- */
-function recordIframeVersion(version: string | null | undefined): void {
-  try {
-    if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem('iframe-version', version ?? 'undefined')
-    }
-  } catch (error) {
-    debugLog('Failed to record iframe-version diagnostic:', error)
-  }
-}
-
-/**
- * Reason passed to {@link IframeManagerCallbacks.onConnectionLost} — derived
- * from the public event payload so the two unions cannot drift.
- */
 type IframeConnectionLostReason = EmbeddedWalletConnectionLostPayload['reason']
 
 interface IframeManagerCallbacks {
@@ -341,17 +237,9 @@ interface IframeManagerCallbacks {
 }
 
 export class IframeManager {
-  private messenger: Messenger
-
   private connection: Connection<IframeAPI> | undefined
 
   private remote: IframeAPI | undefined
-
-  private readonly storage: IStorage
-
-  private readonly sdkConfiguration: SDKConfiguration
-
-  private readonly callbacks: IframeManagerCallbacks
 
   private isInitialized = false
 
@@ -379,28 +267,11 @@ export class IframeManager {
   private hasReportedRemoteReconnect = false
 
   constructor(
-    configuration: SDKConfiguration,
-    storage: IStorage,
-    messenger: Messenger,
-    callbacks: IframeManagerCallbacks = {}
-  ) {
-    if (!configuration) {
-      throw new ConfigurationError('Configuration is required for IframeManager')
-    }
-
-    if (!storage) {
-      throw new ConfigurationError('Storage is required for IframeManager')
-    }
-
-    if (!messenger) {
-      throw new ConfigurationError('Messenger is required for IframeManager')
-    }
-
-    this.sdkConfiguration = configuration
-    this.storage = storage
-    this.messenger = messenger
-    this.callbacks = callbacks
-  }
+    readonly sdkConfiguration: SDKConfiguration,
+    private readonly storage: IStorage,
+    private readonly messenger: Messenger,
+    private readonly callbacks: IframeManagerCallbacks = {}
+  ) {}
 
   /**
    * Notify the parent of a connection-health transition. Consumer callbacks
@@ -618,47 +489,43 @@ export class IframeManager {
     return this.remote
   }
 
-  /**
-   * Invoke a remote RPC with a per-call timeout. Penpal bounds the RPC when
-   * handed a `CallOptions` timeout (see connectRemoteProxy); on expiry it
-   * rejects with a METHOD_CALL_TIMEOUT PenpalError, which we map to a typed
-   * `IframeRpcTimeoutError`. A timed-out RPC means the iframe is frozen or
-   * unresponsive, so in addition to failing this call we:
-   * - mark the manager failed so the parent rebuilds a fresh iframe +
-   *   messenger on the next operation (see `getIframeManager()` in
-   *   embeddedWallet), and
-   * - tear down the connection so concurrent in-flight RPCs reject with
-   *   CONNECTION_DESTROYED immediately instead of hanging out their own
-   *   windows, and the stale window listener/port are released.
-   */
-  private async callRemote<T>(
-    method: string,
-    timeoutMs: number,
-    invoke: (options: CallOptions) => Promise<T>
-  ): Promise<T> {
+  private async rpc<K extends Method>(
+    method: K,
+    buildRequest: () => IframeRequests[K] | Promise<IframeRequests[K]>
+  ): Promise<IframeResponses[K]> {
+    if (
+      (method === 'create' || method === 'import' || method === 'recover') &&
+      !this.sdkConfiguration.shieldConfiguration
+    ) {
+      throw new Error('shieldConfiguration is required')
+    }
+    const remote = await this.ensureConnection()
+    const request = await buildRequest()
+    // Signing can race with destroy() while reading authentication.
+    if (method === 'sign') this.assertAlive()
+    const timeoutMs = timeouts[method]
     try {
-      return await invoke(new CallOptions({ timeout: timeoutMs }))
+      const response = await remote[method](request, new CallOptions({ timeout: timeoutMs }))
+      if (method !== 'logout' && 'error' in response) {
+        const failure = iframeErrors.get(String(response.error))
+        // Unknown errors must also take an unusable account out of READY.
+        if (!failure || failure.clearAccount) this.storage.remove(StorageKeys.ACCOUNT)
+        if (failure) throw new failure.error()
+        throw new OpenfortError(OPENFORT_AUTH_ERROR_CODES.INTERNAL_ERROR, `Unknown error: ${response.error}`)
+      }
+      return response
     } catch (error) {
       if (error instanceof PenpalError && error.code === 'METHOD_CALL_TIMEOUT') {
         this.hasFailed = true
         this.clearConnection()
-        // Logout is an intentional teardown: the timeout must still bound the
-        // logout flow (hasFailed + teardown above), but reporting it as a
-        // connection-health event would tell hosts the connection degraded in
-        // the middle of a deliberate logout, prompting reactions (e.g. a
-        // WebView reload) that race the teardown.
+        // Logout is deliberate teardown, so it must not trigger a WebView reload.
         if (method !== 'logout') {
           this.notifyConnectionLost('rpc-timeout')
         }
         throw method === 'sign' ? new IframeSignTimeoutError(timeoutMs) : new IframeRpcTimeoutError(method, timeoutMs)
       }
       if (error instanceof PenpalError && error.code === 'CONNECTION_DESTROYED') {
-        // Torn down mid-call. For a REMOTE-initiated destroy this is the only
-        // path that marks the manager for rebuild — without it, it stays
-        // isLoaded()-but-dead, throwing forever until logout. Local teardowns
-        // already left the manager unusable (timeout sets hasFailed, consumer
-        // destroy sets isDestroyed), so this is harmless there. No notify:
-        // the next operation rebuilds against a fresh manager.
+        // A remote destroy must also force the next operation to rebuild.
         this.hasFailed = true
         throw new IframeConnectionDestroyedError(method)
       }
@@ -666,239 +533,90 @@ export class IframeManager {
     }
   }
 
-  private handleError(error: any): never {
-    if (isErrorResponse(error)) {
-      if (error.error === NOT_CONFIGURED_ERROR) {
-        this.storage.remove(StorageKeys.ACCOUNT)
-        throw new NotConfiguredError()
-      } else if (error.error === MISSING_USER_ENTROPY_ERROR) {
-        this.storage.remove(StorageKeys.ACCOUNT)
-        throw new MissingRecoveryPasswordError()
-      } else if (error.error === MISSING_PROJECT_ENTROPY_ERROR) {
-        this.storage.remove(StorageKeys.ACCOUNT)
-        throw new MissingProjectEntropyError()
-      } else if (error.error === INCORRECT_USER_ENTROPY_ERROR) {
-        throw new WrongRecoveryPasswordError()
-      } else if (error.error === MISSING_PASSKEY_ERROR) {
-        this.storage.remove(StorageKeys.ACCOUNT)
-        throw new MissingRecoveryPasswordError()
-      } else if (error.error === INCORRECT_PASSKEY_ERROR) {
-        throw new WrongPasskeyError()
-      } else if (error.error === OTP_REQUIRED_ERROR) {
-        throw new OTPRequiredError()
-      }
-      // Unknown errors also clear the stored account: an account the child
-      // keeps rejecting with an unrecognized error string would otherwise
-      // stay READY and fail every operation until logout. The accepted cost
-      // is that a transient child-side failure surfacing as an unknown error
-      // sends the user back through recovery.
-      this.storage.remove(StorageKeys.ACCOUNT)
-      throw new OpenfortError(OPENFORT_AUTH_ERROR_CODES.INTERNAL_ERROR, `Unknown error: ${error.error}`)
-    }
-    throw error
-  }
-
-  private async buildRequestConfiguration(): Promise<RequestConfiguration> {
-    const authentication = await Authentication.fromStorage(this.storage)
-    if (!authentication) {
+  private async configuration(): Promise<{ playerID: string; requestConfiguration: RequestConfiguration }> {
+    const auth = await Authentication.fromStorage(this.storage)
+    if (!auth) {
       throw new SessionError(OPENFORT_AUTH_ERROR_CODES.NOT_LOGGED_IN, 'Must be authenticated to create a signer')
     }
-
-    const shieldAuthentication: IframeAuthentication = {
-      auth: ShieldAuthType.OPENFORT,
-      authProvider: authentication.thirdPartyProvider,
-      token: authentication.token || undefined,
-      tokenType: authentication.thirdPartyTokenType,
-    }
-
+    const config = this.sdkConfiguration
+    const token = auth.token || undefined
     return {
-      thirdPartyProvider: authentication.thirdPartyProvider,
-      thirdPartyTokenType: authentication.thirdPartyTokenType,
-      token: authentication.token || undefined,
-      cookieSession: this.sdkConfiguration.cookieSession || undefined,
-      publishableKey: this.sdkConfiguration.baseConfiguration.publishableKey,
-      openfortURL: this.sdkConfiguration.backendUrl,
-      shieldAuthentication,
-      shieldAPIKey: this.sdkConfiguration.shieldConfiguration?.shieldPublishableKey || '',
-      shieldURL: this.sdkConfiguration.shieldUrl,
-      encryptionKey: undefined,
-      appNativeIdentifier: this.sdkConfiguration?.nativeAppIdentifier ?? undefined,
+      playerID: auth.userId,
+      requestConfiguration: {
+        thirdPartyProvider: auth.thirdPartyProvider,
+        thirdPartyTokenType: auth.thirdPartyTokenType,
+        token,
+        cookieSession: config.cookieSession || undefined,
+        publishableKey: config.baseConfiguration.publishableKey,
+        openfortURL: config.backendUrl,
+        shieldAuthentication: {
+          auth: 'openfort',
+          authProvider: auth.thirdPartyProvider,
+          token,
+          tokenType: auth.thirdPartyTokenType,
+        },
+        shieldAPIKey: config.shieldConfiguration?.shieldPublishableKey || '',
+        shieldURL: config.shieldUrl,
+        encryptionKey: undefined,
+        appNativeIdentifier: config.nativeAppIdentifier,
+      },
     }
   }
 
-  private async buildIFrameRequestConfiguration(): Promise<IframeConfiguration> {
-    const authentication = await Authentication.fromStorage(this.storage)
-    if (!authentication) {
-      throw new SessionError(OPENFORT_AUTH_ERROR_CODES.NOT_LOGGED_IN, 'Must be authenticated to create a signer')
-    }
-
-    const shieldAuthentication: IframeAuthentication = {
-      auth: ShieldAuthType.OPENFORT,
-      authProvider: authentication.thirdPartyProvider,
-      token: authentication.token || undefined,
-      tokenType: authentication.thirdPartyTokenType,
-    }
-
-    const iframeConfiguration: IframeConfiguration = {
-      thirdPartyTokenType: authentication.thirdPartyTokenType ?? null,
-      thirdPartyProvider: authentication.thirdPartyProvider ?? null,
-      accessToken: authentication.token || null,
-      playerID: authentication.userId,
-      recovery: shieldAuthentication,
-      chainId: null,
-      password: null,
-      passkey: null,
-    }
-    return iframeConfiguration
-  }
-
-  async create(params: SignerCreateRequest): Promise<CreateResponse> {
-    if (!this.sdkConfiguration.shieldConfiguration) {
-      throw new Error('shieldConfiguration is required')
-    }
-
-    const remote = await this.ensureConnection()
-
-    const iframeConfiguration = await this.buildIFrameRequestConfiguration()
-    iframeConfiguration.chainId = params.chainId ?? null
-    iframeConfiguration.password = params?.entropy?.recoveryPassword ?? null
-    iframeConfiguration.recovery = {
-      ...iframeConfiguration.recovery,
-      encryptionSession: params?.entropy?.encryptionSession,
-    }
-    iframeConfiguration.passkey = params?.entropy?.passkey ?? null
-    const request: CreateRequest = {
+  private async accountRequest(entropy?: EntropyResponse): Promise<AccountRequest> {
+    const { playerID, requestConfiguration: config } = await this.configuration()
+    return {
       uuid: randomUUID(),
-      action: Event.CREATE,
-      recovery: iframeConfiguration.recovery,
-      publishableKey: this.sdkConfiguration.baseConfiguration.publishableKey,
-      shieldAPIKey: this.sdkConfiguration.shieldConfiguration?.shieldPublishableKey || '',
-      accessToken: iframeConfiguration.accessToken,
-      cookieSession: this.sdkConfiguration.cookieSession || undefined,
-      playerID: iframeConfiguration.playerID,
-      thirdPartyProvider: iframeConfiguration.thirdPartyProvider,
-      thirdPartyTokenType: iframeConfiguration.thirdPartyTokenType,
-      encryptionKey: iframeConfiguration.password,
-      encryptionSession: iframeConfiguration.recovery?.encryptionSession ?? null,
-      passkey: iframeConfiguration.passkey ?? null,
-      openfortURL: this.sdkConfiguration.backendUrl,
-      shieldURL: this.sdkConfiguration.shieldUrl,
-      chainId: params.chainId ?? null,
-      accountType: params.accountType,
-      chainType: params.chainType,
-      nativeAppIdentifier: this.sdkConfiguration?.nativeAppIdentifier ?? null,
+      playerID,
+      recovery: { ...config.shieldAuthentication, encryptionSession: entropy?.encryptionSession },
+      publishableKey: config.publishableKey,
+      shieldAPIKey: config.shieldAPIKey,
+      accessToken: config.token ?? null,
+      cookieSession: config.cookieSession,
+      thirdPartyProvider: config.thirdPartyProvider ?? null,
+      thirdPartyTokenType: config.thirdPartyTokenType ?? null,
+      encryptionKey: entropy?.recoveryPassword ?? null,
+      encryptionSession: entropy?.encryptionSession ?? null,
+      passkey: entropy?.passkey ?? null,
+      openfortURL: config.openfortURL,
+      shieldURL: config.shieldURL,
+      nativeAppIdentifier: config.appNativeIdentifier ?? null,
     }
-
-    const response = await this.callRemote('create', RECOVERY_RPC_TIMEOUT_MS, (options) =>
-      remote.create(request, options)
-    )
-
-    if (isErrorResponse(response)) {
-      this.handleError(response)
-    }
-
-    recordIframeVersion(response.version)
-    return response
   }
 
-  async import(params: SignerImportRequest): Promise<ImportResponse> {
-    if (!this.sdkConfiguration.shieldConfiguration) {
-      throw new Error('shieldConfiguration is required')
-    }
-
-    const remote = await this.ensureConnection()
-
-    const iframeConfiguration = await this.buildIFrameRequestConfiguration()
-    iframeConfiguration.chainId = params.chainId ?? null
-    iframeConfiguration.password = params?.entropy?.recoveryPassword ?? null
-    iframeConfiguration.recovery = {
-      ...iframeConfiguration.recovery,
-      encryptionSession: params?.entropy?.encryptionSession,
-    }
-    iframeConfiguration.passkey = params?.entropy?.passkey ?? null
-    const request: ImportRequest = {
-      uuid: randomUUID(),
-      action: Event.IMPORT,
-      privateKey: params.privateKey,
-      recovery: iframeConfiguration.recovery,
-      publishableKey: this.sdkConfiguration.baseConfiguration.publishableKey,
-      shieldAPIKey: this.sdkConfiguration.shieldConfiguration?.shieldPublishableKey || '',
-      accessToken: iframeConfiguration.accessToken,
-      cookieSession: this.sdkConfiguration.cookieSession || undefined,
-      playerID: iframeConfiguration.playerID,
-      thirdPartyProvider: iframeConfiguration.thirdPartyProvider,
-      thirdPartyTokenType: iframeConfiguration.thirdPartyTokenType,
-      encryptionKey: iframeConfiguration.password,
-      encryptionSession: iframeConfiguration.recovery?.encryptionSession ?? null,
-      passkey: iframeConfiguration.passkey ?? null,
-      openfortURL: this.sdkConfiguration.backendUrl,
-      shieldURL: this.sdkConfiguration.shieldUrl,
-      chainId: params.chainId ?? null,
-      accountType: params.accountType,
-      chainType: params.chainType,
-      nativeAppIdentifier: this.sdkConfiguration?.nativeAppIdentifier ?? null,
-    }
-
-    const response = await this.callRemote('import', RECOVERY_RPC_TIMEOUT_MS, (options) =>
-      remote.import(request, options)
-    )
-
-    if (isErrorResponse(response)) {
-      this.handleError(response)
-    }
-
-    recordIframeVersion(response.version)
-    return response
+  async create({ entropy, accountType, chainType, chainId }: SignerCreateRequest): Promise<IframeResponses['create']> {
+    return this.rpc('create', async () => ({
+      ...(await this.accountRequest(entropy)),
+      action: 'create',
+      accountType,
+      chainType,
+      chainId: chainId ?? null,
+    }))
   }
 
-  async recover(params: SignerRecoverRequest): Promise<RecoverResponse> {
-    if (!this.sdkConfiguration.shieldConfiguration) {
-      throw new Error('shieldConfiguration is required')
-    }
+  async import({
+    entropy,
+    accountType,
+    chainType,
+    chainId,
+    privateKey,
+  }: SignerImportRequest): Promise<IframeResponses['import']> {
+    return this.rpc('import', async () => ({
+      ...(await this.accountRequest(entropy)),
+      action: 'import',
+      accountType,
+      chainType,
+      chainId: chainId ?? null,
+      privateKey,
+    }))
+  }
 
-    const acc = await Account.fromStorage(this.storage)
-
-    const remote = await this.ensureConnection()
-
-    const iframeConfiguration = await this.buildIFrameRequestConfiguration()
-    iframeConfiguration.chainId = acc?.chainId ?? null
-    iframeConfiguration.password = params?.entropy?.recoveryPassword ?? null
-    iframeConfiguration.recovery = {
-      ...iframeConfiguration.recovery,
-      encryptionSession: params?.entropy?.encryptionSession,
-    }
-    iframeConfiguration.passkey = params?.entropy?.passkey ?? null
-
-    const request: RecoverRequest = {
-      uuid: randomUUID(),
-      action: Event.RECOVER,
-      recovery: iframeConfiguration.recovery,
-      publishableKey: this.sdkConfiguration.baseConfiguration.publishableKey,
-      shieldAPIKey: this.sdkConfiguration.shieldConfiguration?.shieldPublishableKey || '',
-      accessToken: iframeConfiguration.accessToken,
-      cookieSession: this.sdkConfiguration.cookieSession || undefined,
-      playerID: iframeConfiguration.playerID,
-      thirdPartyProvider: iframeConfiguration.thirdPartyProvider,
-      thirdPartyTokenType: iframeConfiguration.thirdPartyTokenType,
-      encryptionKey: iframeConfiguration.password,
-      encryptionSession: iframeConfiguration.recovery?.encryptionSession ?? null,
-      passkey: iframeConfiguration.passkey ?? null,
-      openfortURL: this.sdkConfiguration.backendUrl,
-      shieldURL: this.sdkConfiguration.shieldUrl,
-      account: params.account,
-      nativeAppIdentifier: this.sdkConfiguration?.nativeAppIdentifier ?? null,
-    }
-
-    const response = await this.callRemote('recover', RECOVERY_RPC_TIMEOUT_MS, (options) =>
-      remote.recover(request, options)
-    )
-
-    if (isErrorResponse(response)) {
-      this.handleError(response)
-    }
-
-    recordIframeVersion(response.version)
-    return response
+  async recover({ entropy, account }: SignerRecoverRequest): Promise<IframeResponses['recover']> {
+    return this.rpc('recover', async () => ({
+      ...(await this.accountRequest(entropy)),
+      action: 'recover',
+      account,
+    }))
   }
 
   async sign(
@@ -907,216 +625,76 @@ export class IframeManager {
     requireHash?: boolean,
     chainType?: string
   ): Promise<string> {
-    debugLog('[iframe] ensureConnection')
-    const remote = await this.ensureConnection()
-
-    const request = new SignRequest(
-      randomUUID(),
+    const { signature } = await this.rpc('sign', async () => ({
+      uuid: randomUUID(),
+      action: 'sign',
       message,
-      await this.buildRequestConfiguration(),
       requireArrayify,
       requireHash,
-      chainType
-    )
-    debugLog('[iframe] done ensureConnection')
-
-    // `ensureConnection()` and `buildRequestConfiguration()` both await; a
-    // consumer's `destroy()` can land in that window, tearing the connection
-    // down underneath us. Re-assert liveness before issuing the RPC so we
-    // reject with a precise teardown error instead of signing against a dead
-    // connection (matching the post-await checkpoint invariant in
-    // `initialize()`).
-    this.assertAlive()
-
-    // `remote.sign()` has no inherent upper bound: the penpal handshake's 10s
-    // timeout (see `connect()` in doInitialize) only covers connection setup,
-    // so a dismissed passkey prompt or a frozen iframe would leave this await
-    // hanging forever and the caller stuck on "Processing". `callRemote` maps
-    // penpal's METHOD_CALL_TIMEOUT to a typed IframeSignTimeoutError and
-    // poisons the manager so the parent rebuilds a fresh iframe. 90s is
-    // deliberately generous — a biometric prompt can legitimately take
-    // 30-60s, where the 10s connect timeout would false-positive.
-    const response: SignResponse = await this.callRemote('sign', DEFAULT_SIGN_TIMEOUT_MS, (options) =>
-      remote.sign(request, options)
-    )
-    debugLog('[iframe] response', response)
-    if (isErrorResponse(response)) {
-      this.handleError(response)
-    }
-
-    // Guard against an empty/missing signature slipping through. Posting an
-    // empty signature downstream would build a malformed UserOperation; fail
-    // fast with a typed error so the caller can surface it. This runs before
-    // the `iframe-version` write so a malformed response never mutates
-    // persisted diagnostic state.
-    if (!response.signature) {
-      throw new IframeSignEmptyResponseError()
-    }
-
-    recordIframeVersion(response.version)
-    return response.signature
+      chainType: chainType || 'EVM',
+      requestConfiguration: (await this.configuration()).requestConfiguration,
+    }))
+    if (!signature) throw new IframeSignEmptyResponseError()
+    return signature
   }
 
-  async switchChain(chainId: number): Promise<SwitchChainResponse> {
-    const remote = await this.ensureConnection()
-
-    const request = new SwitchChainRequest(randomUUID(), chainId, await this.buildRequestConfiguration())
-
-    // Mutation budget, not query: child-side switchChain creates a new smart
-    // account via the backend and persists it — see RECOVERY_RPC_TIMEOUT_MS.
-    const response = await this.callRemote('switchChain', RECOVERY_RPC_TIMEOUT_MS, (options) =>
-      remote.switchChain(request, options)
-    )
-
-    if (isErrorResponse(response)) {
-      this.handleError(response)
-    }
-    return response
+  async switchChain(chainId: number): Promise<IframeResponses['switchChain']> {
+    return this.rpc('switchChain', async () => ({
+      uuid: randomUUID(),
+      action: 'switch-chain',
+      chainId,
+      requestConfiguration: (await this.configuration()).requestConfiguration,
+    }))
   }
 
   async export(): Promise<string> {
-    const remote = await this.ensureConnection()
-
-    const request = new ExportPrivateKeyRequest(randomUUID(), await this.buildRequestConfiguration())
-
-    const response = await this.callRemote('export', RECOVERY_RPC_TIMEOUT_MS, (options) =>
-      remote.export(request, options)
-    )
-
-    if (isErrorResponse(response)) {
-      this.handleError(response)
-    }
-
-    recordIframeVersion((response as ExportPrivateKeyResponse).version)
+    const response = await this.rpc('export', async () => ({
+      uuid: randomUUID(),
+      action: 'export',
+      requestConfiguration: (await this.configuration()).requestConfiguration,
+    }))
     return response.key
   }
 
-  // eslint-disable-next-line consistent-return
   async setRecoveryMethod(
     recoveryMethod: RecoveryMethod,
     recoveryPassword?: string,
     encryptionSession?: string,
-    passkeyKey?: string, // base64url-encoded key material
+    passkeyKey?: string,
     passkeyId?: string
   ): Promise<void> {
-    const remote = await this.ensureConnection()
-
-    const request = new SetRecoveryMethodRequest(
-      randomUUID(),
+    await this.rpc('setRecoveryMethod', async () => ({
+      uuid: randomUUID(),
+      action: 'set-recovery-method',
       recoveryMethod,
-      await this.buildRequestConfiguration(),
       recoveryPassword,
       encryptionSession,
       passkeyKey,
-      passkeyId
-    )
-
-    const response = await this.callRemote('setRecoveryMethod', RECOVERY_RPC_TIMEOUT_MS, (options) =>
-      remote.setRecoveryMethod(request, options)
-    )
-
-    if (isErrorResponse(response)) {
-      this.handleError(response)
-    }
-
-    recordIframeVersion((response as SetRecoveryMethodResponse).version)
+      passkeyId,
+      requestConfiguration: (await this.configuration()).requestConfiguration,
+    }))
   }
 
-  async getCurrentDevice(playerId: string): Promise<GetCurrentDeviceResponse | null> {
-    const remote = await this.ensureConnection()
-
-    const request = new GetCurrentDeviceRequest(randomUUID(), playerId)
-
+  async getCurrentDevice(playerID: string): Promise<IframeResponses['getCurrentDevice'] | null> {
     try {
-      const response = await this.callRemote('getCurrentDevice', QUERY_RPC_TIMEOUT_MS, (options) =>
-        remote.getCurrentDevice(request, options)
-      )
-
-      if (isErrorResponse(response)) {
-        this.handleError(response)
-      }
-
-      recordIframeVersion((response as GetCurrentDeviceResponse).version)
-      return response
-    } catch (e) {
-      if (e instanceof NotConfiguredError) {
-        return null
-      }
-      throw e
-    }
-  }
-
-  async updateAuthentication(): Promise<void> {
-    if (!this.isLoaded() || !this.remote) {
-      debugLog('IframeManager not loaded, skipping authentication update')
-      return
-    }
-    const authentication = await Authentication.fromStorage(this.storage)
-    if (!authentication) {
-      debugLog('No authentication found, skipping update')
-      return
-    }
-
-    // Re-read after the await above: a concurrent RPC timeout can run
-    // clearConnection() (nulling this.remote) while we were reading storage —
-    // the narrowing from the top guard does not survive the await.
-    const remote = this.remote
-    if (!remote) {
-      debugLog('Connection was torn down during authentication update, skipping')
-      return
-    }
-
-    if (!authentication.token) {
-      debugLog('Cookie session holds no token, skipping authentication update')
-      return
-    }
-
-    const request = new UpdateAuthenticationRequest(randomUUID(), authentication.token)
-
-    debugLog('Updating authentication in iframe with token')
-    const response = await this.callRemote('updateAuthentication', QUERY_RPC_TIMEOUT_MS, (options) =>
-      remote.updateAuthentication(request, options)
-    )
-    if (isErrorResponse(response)) {
-      this.handleError(response)
+      return await this.rpc('getCurrentDevice', () => ({ uuid: randomUUID(), action: 'get-current-device', playerID }))
+    } catch (error) {
+      if (error instanceof NotConfiguredError) return null
+      throw error
     }
   }
 
   async disconnect(): Promise<void> {
-    const remote = await this.ensureConnection()
-    const request = { uuid: randomUUID() }
-    await this.callRemote('logout', LOGOUT_RPC_TIMEOUT_MS, (options) => remote.logout(request, options))
+    await this.rpc('logout', () => ({ uuid: randomUUID() }))
   }
 
-  /**
-   * Handle incoming message (for React Native)
-   */
-  async onMessage(message: any): Promise<void> {
-    debugLog('[HANDSHAKE DEBUG] IframeManager.onMessage called with:', message)
-
-    if (this.messenger instanceof ReactNativeMessenger) {
-      // If we haven't initialized yet, do it now
-      if (!this.isInitialized && !this.connection) {
-        debugLog('[HANDSHAKE DEBUG] First message received, initializing connection...')
-
-        // Initialize connection asynchronously but don't wait for it
-        // This allows the handshake messages to be processed immediately
-        this.initialize().catch((error) => {
-          debugLog('[HANDSHAKE DEBUG] Failed to initialize connection:', error)
-        })
-      } else {
-        debugLog(
-          '[HANDSHAKE DEBUG] Connection already initialized ' +
-            `(isInitialized: ${this.isInitialized}, hasConnection: ${!!this.connection})`
-        )
-      }
-
-      // Always handle the message
-      debugLog('[HANDSHAKE DEBUG] Passing message to ReactNativeMessenger')
-      this.messenger.handleMessage(message)
-    } else {
-      debugLog('[HANDSHAKE DEBUG] Not a ReactNativeMessenger, ignoring message')
+  async onMessage(message: unknown): Promise<void> {
+    if (!(this.messenger instanceof ReactNativeMessenger)) return
+    // Start the handshake without blocking delivery of the first SYN.
+    if (!this.isInitialized && !this.connection) {
+      this.initialize().catch((error) => debugLog('Failed to initialize connection:', error))
     }
+    this.messenger.handleMessage(message)
   }
 
   isLoaded(): boolean {

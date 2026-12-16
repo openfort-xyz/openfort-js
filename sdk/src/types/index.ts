@@ -3,9 +3,8 @@
 // public surface rather than an accidental cost. Consumers who want a narrow
 // import use the `./errors` or `./types` subpath entry points instead.
 export type { ShieldAuthOptions, ShieldOptions } from '@openfort/shield-js'
-export { AuthApi } from '../api/auth'
+export { AuthApi, UserApi } from '../api/auth'
 export { EmbeddedWalletApi } from '../api/embeddedWallet'
-export { UserApi } from '../api/user'
 // Enumerated explicitly. `export *` here would publish internal config
 // types as public API.
 export {

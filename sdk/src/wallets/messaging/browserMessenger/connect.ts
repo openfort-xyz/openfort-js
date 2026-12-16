@@ -12,10 +12,6 @@ type Options = {
    */
   messenger: Messenger
   /**
-   * Methods that may be called by the remote.
-   */
-  methods?: Methods
-  /**
    * The amount of time, in milliseconds, Penpal should wait
    * for a connection to be established before rejecting the connection promise.
    */
@@ -46,7 +42,6 @@ const usedMessengers = new WeakSet<Messenger>()
  */
 const connect = <TMethods extends Methods>({
   messenger,
-  methods = {},
   timeout,
   channel,
   log,
@@ -102,7 +97,6 @@ const connect = <TMethods extends Methods>({
 
       const { remoteProxy, destroy } = await shakeHands<TMethods>({
         messenger,
-        methods,
         timeout,
         channel,
         log,

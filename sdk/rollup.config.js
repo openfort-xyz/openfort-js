@@ -60,7 +60,7 @@ const modules = {
     replace({
       exclude: 'node_modules/**',
       preventAssignment: true,
-      __SDK_VERSION__: pkg.version,
+      __SDK_VERSION__: JSON.stringify(pkg.version),
     }),
   ],
 }
@@ -112,7 +112,7 @@ const cjs = {
     replace({
       exclude: 'node_modules/**',
       preventAssignment: true,
-      __SDK_VERSION__: pkg.version,
+      __SDK_VERSION__: JSON.stringify(pkg.version),
     }),
     visualizer(),
   ],

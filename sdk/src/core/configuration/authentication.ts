@@ -10,21 +10,12 @@ export class Authentication {
     public readonly thirdPartyTokenType?: string
   ) {}
 
-  // Access to third party auth token
-  private static thirdPartyAuthToken: string
-
-  get provider(): string | undefined {
-    return this.thirdPartyProvider
-  }
-
-  get tokenType(): string | undefined {
-    return this.thirdPartyTokenType
-  }
+  private static readonly thirdPartyTokens = new WeakMap<IStorage, string>()
 
   save(storage: IStorage): void {
     const isThirdParty = this.type === 'third_party'
     if (isThirdParty) {
-      Authentication.thirdPartyAuthToken = this.token
+      Authentication.thirdPartyTokens.set(storage, this.token)
     }
 
     storage.save(
@@ -40,7 +31,7 @@ export class Authentication {
   }
 
   static clear(storage: IStorage): void {
-    Authentication.thirdPartyAuthToken = ''
+    Authentication.thirdPartyTokens.delete(storage)
     // Clear the storage
     storage.remove(StorageKeys.AUTHENTICATION)
   }
@@ -53,7 +44,7 @@ export class Authentication {
       const parsed = JSON.parse(data)
 
       if (parsed.type === 'third_party') {
-        parsed.token = Authentication.thirdPartyAuthToken
+        parsed.token = Authentication.thirdPartyTokens.get(storage)
       }
 
       return new Authentication(
@@ -66,5 +57,20 @@ export class Authentication {
     } catch {
       return null
     }
+  }
+}
+
+export function authHeaders(auth: Authentication | undefined, publishableKey: string) {
+  if (auth?.thirdPartyProvider) {
+    return {
+      authorization: `Bearer ${publishableKey}`,
+      'x-player-token': auth.token,
+      'x-auth-provider': auth.thirdPartyProvider,
+      'x-token-type': auth.thirdPartyTokenType,
+    }
+  }
+  return {
+    'x-project-key': publishableKey,
+    ...(auth && { authorization: `Bearer ${auth.token}` }),
   }
 }

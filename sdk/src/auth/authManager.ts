@@ -1,48 +1,27 @@
-import type { BackendApiClients } from '@openfort/openapi-clients'
-import type {
-  GetSessionGet200Response,
-  LinkSocialPostRequest,
-  AuthV2ApiLinkSiweNoncePostRequest as SIWEApiLinkSiweNoncePostRequest,
-  AuthV2ApiSiweNoncePostRequest as SIWEApiSiweNoncePostRequest,
-  AuthV2ApiSiweVerifyPostRequest as SIWEApiSiweVerifyPostRequest,
-  SocialSignInRequest,
-} from '@openfort/openapi-clients/dist/backend'
-import type { Authentication } from '../core/configuration/authentication'
+import type { SDKContext } from '../core/config/context'
+import { Authentication, authHeaders } from '../core/configuration/authentication'
 import { OPENFORT_AUTH_ERROR_CODES } from '../core/errors/authErrorCodes'
-import { ConfigurationError, OpenfortError, SessionError } from '../core/errors/openfortError'
-import { withApiError } from '../core/errors/withApiError'
+import {
+  AuthenticationError,
+  ConfigurationError,
+  OpenfortError,
+  RequestError,
+  SessionError,
+} from '../core/errors/openfortError'
+import { call, withApiError } from '../core/errors/withApiError'
 import {
   AuthActionRequiredActions,
   type AuthActionRequiredResponse,
   type AuthResponse,
   type InitializeOAuthOptions,
   type OAuthProvider,
-  type Session,
+  OpenfortEvents,
   type SIWEInitResponse,
   type ThirdPartyAuthProvider,
   type User,
-  type UserAccount,
 } from '../types/types'
-import { debugLog } from '../utils/debug'
 
-/**
- * Maps backend user to SDK user type
- * Accepts any user-like object with the necessary fields
- */
-function mapUser(user: {
-  id?: string
-  email?: string
-  name?: string | null
-  image?: string | null
-  emailVerified?: boolean
-  createdAt?: string
-  isAnonymous?: boolean
-  updatedAt?: string
-  phoneNumber?: string
-  phoneNumberVerified?: boolean
-  linkedAccounts?: UserAccount[]
-  metadata?: Record<string, unknown>
-}): User {
+function mapUser(user: Partial<User> | null | undefined): User {
   if (!user) {
     throw new OpenfortError(OPENFORT_AUTH_ERROR_CODES.INTERNAL_ERROR, 'User data is missing')
   }
@@ -62,817 +41,353 @@ function mapUser(user: {
   }
 }
 
-/**
- * Maps backend session to SDK session type
- * Accepts any session-like object with the necessary fields
- */
-function mapSession(
-  session:
-    | {
-        id?: string
-        token: string
-        userId: string
-        expiresAt?: string
-        createdAt?: string
-        updatedAt?: string
-      }
-    | undefined
-    | null
-): Session | undefined {
-  if (!session) return undefined
+function socialRequest(provider: OAuthProvider, callbackURL: string, options?: InitializeOAuthOptions) {
   return {
-    id: session.id,
-    token: session.token,
-    userId: session.userId,
-    expiresAt: session.expiresAt,
-    createdAt: session.createdAt,
-    updatedAt: session.updatedAt,
+    provider,
+    callbackURL,
+    scopes: options?.scopes?.split(' '),
+    disableRedirect: options?.skipBrowserRedirect ?? false,
   }
 }
 
+function isSessionRejected(error: unknown): boolean {
+  if (error instanceof SessionError) return true
+  return error instanceof OpenfortError && (error.statusCode === 401 || error.statusCode === 403)
+}
+
 export class AuthManager {
-  private backendApiClientsInstance?: BackendApiClients
+  private refresh?: Promise<User | undefined>
 
-  private publishableKeyInstance?: string
+  constructor(private readonly context: SDKContext) {}
 
-  private cookieSession = false
-
-  public setBackendApiClients(
-    backendApiClients: BackendApiClients,
-    publishableKey: string,
-    cookieSession = false
-  ): void {
-    this.backendApiClientsInstance = backendApiClients
-    this.publishableKeyInstance = publishableKey
-    this.cookieSession = cookieSession
+  private get publishableKey() {
+    return this.context.configuration.baseConfiguration.publishableKey
   }
 
-  private get backendApiClients(): BackendApiClients {
-    if (!this.backendApiClientsInstance) {
-      throw new ConfigurationError('Backend API clients not initialized')
+  async getAccessToken(): Promise<string | null> {
+    const { configuration, storage } = this.context
+    if (!configuration.thirdPartyAuth) return (await Authentication.fromStorage(storage))?.token || null
+    const { getAccessToken, provider } = configuration.thirdPartyAuth
+    if (!getAccessToken || !provider) {
+      throw new ConfigurationError(
+        'Third party is not configured. Please configure getAccessToken and ' +
+          'thirdPartyAuthProvider in your Openfort instance'
+      )
     }
-    return this.backendApiClientsInstance
-  }
 
-  private get publishableKey(): string {
-    if (!this.publishableKeyInstance) {
-      throw new ConfigurationError('Publishable key not initialized')
+    const token = await getAccessToken()
+
+    if (!token) {
+      throw new AuthenticationError(OPENFORT_AUTH_ERROR_CODES.INVALID_TOKEN, 'Could not get access token')
     }
-    return this.publishableKeyInstance
+
+    let userId = (await Authentication.fromStorage(storage))?.userId
+
+    if (!userId) {
+      const result = await this.authenticateThirdParty(provider, token)
+      userId = result.userId
+    }
+
+    new Authentication('third_party', token, userId, provider, 'idToken').save(storage)
+
+    return token
   }
 
-  /**
-   * Cookie-session projects never return a token: the session lives in an HttpOnly
-   * cookie the page cannot read. A credentialed get-session tells whether the API
-   * set one — '' then marks "signed in, no token", and null keeps meaning "no session"
-   * (e.g. email verification still required).
-   */
-  private async sessionToken(token: string | null | undefined): Promise<string | null> {
-    if (!this.cookieSession || token) return token ?? null
-    const response = await this.backendApiClients.authApi.getSessionGet(undefined, {
-      headers: { 'x-project-key': this.publishableKey },
+  validateAndRefreshToken(forceRefresh?: boolean): Promise<User | undefined> {
+    this.refresh ??= this.refreshCredentials(forceRefresh).finally(() => {
+      this.refresh = undefined
     })
+    return this.refresh
+  }
+
+  private async refreshCredentials(forceRefresh?: boolean): Promise<User | undefined> {
+    const { storage, eventEmitter, configuration } = this.context
+    if (configuration.thirdPartyAuth) {
+      await this.getAccessToken()
+      return
+    }
+    const auth = await Authentication.fromStorage(storage)
+    if (!auth) {
+      throw new SessionError(OPENFORT_AUTH_ERROR_CODES.NOT_LOGGED_IN, 'Must be logged in to validate and refresh token')
+    }
+    let credentials: AuthResponse
+    try {
+      credentials = await this.validateCredentials(auth, forceRefresh)
+    } catch (error) {
+      // A network error, timeout or 5xx says nothing about the session; ending it there
+      // logged users out every time they lost connection.
+      if (isSessionRejected(error)) {
+        Authentication.clear(storage)
+        eventEmitter.emit(OpenfortEvents.ON_LOGOUT)
+      }
+      throw error
+    }
+    if (!credentials.user?.id) {
+      throw new RequestError('No user found in credentials')
+    }
+    if (credentials.token !== auth.token) {
+      new Authentication('session', credentials.token!, credentials.user.id).save(storage)
+    }
+    return credentials.user
+  }
+
+  private get api() {
+    return this.context.clients.authApi
+  }
+
+  private options(auth?: Authentication) {
+    return { headers: authHeaders(auth?.thirdPartyProvider || auth?.token ? auth : undefined, this.publishableKey) }
+  }
+
+  // With HttpOnly cookies a successful login has no readable token. An
+  // empty string marks a session, null still means verification is pending.
+  private async sessionToken(token?: string | null): Promise<string | null> {
+    if (!this.context.configuration.cookieSession || token) return token ?? null
+    const response = await this.api.getSessionGet(undefined, this.options())
     return response.data?.session ? '' : null
   }
 
-  private buildAuthHeaders(anonymousAuthToken?: string) {
-    return {
-      'x-project-key': this.publishableKey,
-      ...(anonymousAuthToken && {
-        authorization: `Bearer ${anonymousAuthToken}`,
-      }),
-    }
-  }
-
-  public async initOAuth(
-    provider: OAuthProvider,
-    redirectUrl: string,
-    options?: InitializeOAuthOptions
-  ): Promise<string> {
-    return await withApiError<string>(
+  private login(
+    context: string,
+    request: () => Promise<{ data: { token?: string | null; user?: unknown } }>
+  ): Promise<AuthResponse> {
+    return withApiError(
       async () => {
-        const response = await this.backendApiClients.authApi.socialSignIn(
-          {
-            socialSignInRequest: {
-              provider,
-              callbackURL: redirectUrl,
-              scopes: options?.scopes?.split(' '),
-              disableRedirect: options?.skipBrowserRedirect ?? false,
-            },
-          },
-          {
-            headers: {
-              'x-project-key': `${this.publishableKey}`,
-            },
-          }
-        )
-        return response.data.url || ''
+        const { data } = await request()
+        return { token: await this.sessionToken(data.token), user: mapUser(data.user as User) }
       },
-      { context: 'initOAuth' }
+      { context }
     )
   }
 
-  async linkOAuthToAnonymous(auth: Authentication, provider: OAuthProvider, redirectUrl: string): Promise<string> {
-    return await withApiError<string>(
-      async () => {
-        const response = await this.backendApiClients.authApi.socialSignIn(
-          {
-            socialSignInRequest: {
-              provider,
-              callbackURL: redirectUrl,
-            },
-          },
-          {
-            headers: {
-              authorization: `Bearer ${auth.token}`,
-              'x-project-key': `${this.publishableKey}`,
-            },
-          }
-        )
-        return response.data.url || ''
-      },
-      { context: 'initOAuth' }
+  async initOAuth(provider: OAuthProvider, redirectUrl: string, options?: InitializeOAuthOptions): Promise<string> {
+    const data = await call('initOAuth', () =>
+      this.api.socialSignIn({ socialSignInRequest: socialRequest(provider, redirectUrl, options) }, this.options())
+    )
+    return data.url || ''
+  }
+
+  async linkOAuthToAnonymous(auth: Authentication, provider: OAuthProvider, callbackURL: string): Promise<string> {
+    const data = await call('initOAuth', () =>
+      this.api.socialSignIn(
+        { socialSignInRequest: { provider, callbackURL } },
+        { headers: { authorization: `Bearer ${auth.token}`, 'x-project-key': this.publishableKey } }
+      )
+    )
+    return data.url || ''
+  }
+
+  registerGuest() {
+    return this.login('registerGuest', () => this.api.signInAnonymousPost(this.options()))
+  }
+
+  loginWithIdToken(provider: OAuthProvider, token: string) {
+    return this.login('loginWithIdToken', () =>
+      this.api.socialSignIn({ socialSignInRequest: { provider, idToken: { token } } }, this.options())
     )
   }
 
-  public async registerGuest(): Promise<AuthResponse> {
-    return withApiError<AuthResponse>(
-      async () => {
-        const response = await this.backendApiClients.authApi.signInAnonymousPost({
-          headers: {
-            'x-project-key': `${this.publishableKey}`,
-          },
-        })
-        return {
-          token: await this.sessionToken(response.data.token),
-          user: mapUser(response.data.user),
-        }
-      },
-      { context: 'registerGuest' }
+  async authenticateThirdParty(provider: ThirdPartyAuthProvider, token: string) {
+    const data = await call('authenticateThirdParty', () =>
+      this.context.clients.userApi.thirdPartyV2({ thirdPartyOAuthRequest: { provider, token } }, this.options())
     )
+    return { userId: data.id }
   }
 
-  public async loginWithIdToken(provider: OAuthProvider, token: string): Promise<AuthResponse> {
-    const request: { socialSignInRequest: SocialSignInRequest } = {
-      socialSignInRequest: {
-        provider: provider,
-        idToken: {
-          token,
-        },
-      },
-    }
-    return await withApiError<AuthResponse>(
-      async () => {
-        const response = await this.backendApiClients.authApi.socialSignIn(request, {
-          headers: {
-            'x-project-key': `${this.publishableKey}`,
-          },
-        })
-        return {
-          token: await this.sessionToken(response.data.token),
-          user: mapUser(response.data.user),
-        }
-      },
-      { context: 'loginWithIdToken' }
+  async initSIWE(address: string): Promise<SIWEInitResponse> {
+    const { nonce } = await call('initSIWE', () =>
+      this.api.siweNoncePost({ siweNoncePostRequest: { walletAddress: address } }, this.options())
     )
+    return { address, nonce }
   }
 
-  public async authenticateThirdParty(provider: ThirdPartyAuthProvider, token: string): Promise<{ userId: string }> {
-    const request = {
-      thirdPartyOAuthRequest: {
-        provider,
-        token,
-      },
-    }
-    return withApiError<{ userId: string }>(
-      async () => {
-        const response = await this.backendApiClients.userApi.thirdPartyV2(request, {
-          headers: {
-            'x-project-key': `${this.publishableKey}`,
-          },
-        })
-        return { userId: response.data.id }
-      },
-      { context: 'authenticateThirdParty' }
+  async linkSIWE(address: string, auth: Authentication): Promise<SIWEInitResponse> {
+    const { nonce } = await call('linkSIWE', () =>
+      this.api.linkSiweNoncePost({ siweNoncePostRequest: { walletAddress: address } }, this.options(auth))
     )
+    return { address, nonce }
   }
 
-  public async initSIWE(address: string): Promise<SIWEInitResponse> {
-    const request: SIWEApiSiweNoncePostRequest = {
-      siweNoncePostRequest: {
-        walletAddress: address,
-      },
-    }
-    const result = await withApiError(
-      async () =>
-        this.backendApiClients.authApi.siweNoncePost(request, {
-          headers: {
-            'x-project-key': `${this.publishableKey}`,
-          },
-        }),
-      { context: 'initSIWE' }
-    )
-
-    return {
-      address: address,
-      nonce: result.data.nonce,
-    }
-  }
-
-  public async linkSIWE(address: string, auth: Authentication): Promise<SIWEInitResponse> {
-    const request: SIWEApiLinkSiweNoncePostRequest = {
-      siweNoncePostRequest: {
-        walletAddress: address,
-      },
-    }
-    const result = await withApiError(
-      async () =>
-        this.backendApiClients.authApi.linkSiweNoncePost(request, {
-          headers: auth.thirdPartyProvider
-            ? {
-                authorization: `Bearer ${this.publishableKey}`,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-player-token': auth.token,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-auth-provider': auth.thirdPartyProvider,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-token-type': auth.thirdPartyTokenType,
-              }
-            : this.buildAuthHeaders(auth.token),
-        }),
-      { context: 'linkSIWE' }
-    )
-
-    return {
-      address: address,
-      nonce: result.data.nonce,
-    }
-  }
-
-  public async authenticateSIWE(
+  authenticateSIWE(
     signature: string,
     message: string,
     walletClientType: string,
     connectorType: string,
     address: string
-  ): Promise<AuthResponse> {
-    const request: SIWEApiSiweVerifyPostRequest = {
-      siweVerifyPostRequest: {
-        signature,
-        walletAddress: address,
-        message,
-        walletClientType,
-        connectorType,
-      },
-    }
-    return withApiError<AuthResponse>(
-      async () => {
-        const response = await this.backendApiClients.authApi.siweVerifyPost(request, {
-          headers: {
-            'x-project-key': `${this.publishableKey}`,
-          },
-        })
-        const userData = response.data.user as unknown as User
-        return {
-          token: await this.sessionToken(response.data.token),
-          user: mapUser(userData),
-        }
-      },
-      { context: 'authenticateSIWE' }
+  ) {
+    return this.login('authenticateSIWE', () =>
+      this.api.siweVerifyPost(
+        { siweVerifyPostRequest: { signature, walletAddress: address, message, walletClientType, connectorType } },
+        this.options()
+      )
     )
   }
 
-  public async loginEmailPassword(email: string, password: string): Promise<AuthResponse> {
-    return withApiError<AuthResponse>(
-      async () => {
-        const response = await this.backendApiClients.authApi.signInEmailPost(
-          {
-            signInEmailPostRequest: {
-              email,
-              password,
-            },
-          },
-          {
-            headers: {
-              'x-project-key': `${this.publishableKey}`,
-            },
-          }
-        )
-        const data = response.data
-        return {
-          token: await this.sessionToken(data.token),
-          user: mapUser(data.user),
-        }
-      },
-      { context: 'loginEmailPassword' }
+  loginEmailPassword(email: string, password: string) {
+    return this.login('loginEmailPassword', () =>
+      this.api.signInEmailPost({ signInEmailPostRequest: { email, password } }, this.options())
     )
   }
 
-  public async requestResetPassword(email: string, redirectUrl: string): Promise<void> {
-    await withApiError<void>(
-      async () => {
-        await this.backendApiClients.authApi.requestPasswordResetPost(
-          {
-            forgetPasswordPostRequest: {
-              email,
-              redirectTo: redirectUrl,
-            },
-          },
-          {
-            headers: {
-              'x-project-key': `${this.publishableKey}`,
-            },
-          }
-        )
-      },
-      { context: 'requestResetPassword' }
+  async requestResetPassword(email: string, redirectTo: string): Promise<void> {
+    await call('requestResetPassword', () =>
+      this.api.requestPasswordResetPost({ forgetPasswordPostRequest: { email, redirectTo } }, this.options())
     )
   }
 
-  public async resetPassword(password: string, token: string): Promise<void> {
-    return withApiError<void>(
-      async () => {
-        await this.backendApiClients.authApi.resetPasswordPost(
-          {
-            resetPasswordPostRequest: {
-              newPassword: password,
-              token,
-            },
-          },
-          {
-            headers: {
-              'x-project-key': `${this.publishableKey}`,
-            },
-          }
-        )
-      },
-      { context: 'resetPassword' }
+  async resetPassword(newPassword: string, token: string): Promise<void> {
+    await call('resetPassword', () =>
+      this.api.resetPasswordPost({ resetPasswordPostRequest: { newPassword, token } }, this.options())
     )
   }
 
-  public async requestEmailVerification(email: string, redirectUrl: string): Promise<void> {
-    await withApiError<void>(
-      async () => {
-        await this.backendApiClients.authApi.sendVerificationEmailPost(
-          {
-            sendVerificationEmailPostRequest: {
-              email,
-              callbackURL: redirectUrl,
-            },
-          },
-          {
-            headers: {
-              'x-project-key': `${this.publishableKey}`,
-            },
-          }
-        )
-      },
-      { context: 'requestEmailVerification' }
+  async requestEmailVerification(email: string, callbackURL: string): Promise<void> {
+    await call('requestEmailVerification', () =>
+      this.api.sendVerificationEmailPost({ sendVerificationEmailPostRequest: { email, callbackURL } }, this.options())
     )
   }
 
-  public async verifyEmail(token: string, callbackURL?: string): Promise<void> {
-    return withApiError<void>(
-      async () => {
-        await this.backendApiClients.authApi.verifyEmailGet({
-          token,
-          callbackURL,
-        })
-      },
-      { context: 'verifyEmail' }
-    )
+  async verifyEmail(token: string, callbackURL?: string): Promise<void> {
+    await call('verifyEmail', () => this.api.verifyEmailGet({ token, callbackURL }))
   }
 
-  public async signupEmailPassword(
+  signupEmailPassword(
     email: string,
     password: string,
     name: string,
-    callbackURL?: string,
-    anonymousAuthToken?: string
+    callbackURL?: string
   ): Promise<AuthResponse | AuthActionRequiredResponse> {
-    return withApiError<AuthResponse | AuthActionRequiredResponse>(
+    return withApiError(
       async () => {
-        const response = await this.backendApiClients.authApi.signUpEmailPost(
-          {
-            signUpEmailPostRequest: {
-              email,
-              password,
-              name,
-              callbackURL,
-            },
-          },
-          {
-            headers: this.buildAuthHeaders(anonymousAuthToken),
-          }
+        const { data } = await this.api.signUpEmailPost(
+          { signUpEmailPostRequest: { email, password, name, callbackURL } },
+          this.options()
         )
-        const data = response.data
         const token = await this.sessionToken(data.token)
-        if (token === null) {
-          return {
-            action: AuthActionRequiredActions.ACTION_VERIFY_EMAIL,
-          }
-        }
-        return {
-          token,
-          user: mapUser(data.user),
-        }
+        if (token === null) return { action: AuthActionRequiredActions.ACTION_VERIFY_EMAIL }
+        return { token, user: mapUser(data.user) }
       },
       { context: 'signupEmailPassword' }
     )
   }
 
-  public async validateCredentials(authentication: Authentication, _forceRefresh?: boolean): Promise<AuthResponse> {
-    debugLog('Validating credentials...')
-
-    const sessionData = await this.getSessionWithToken(authentication, _forceRefresh)
-    // The endpoint answers an expired or revoked session with 200 and a null body.
-    if (!sessionData?.session) {
+  async validateCredentials(auth: Authentication, forceRefresh?: boolean): Promise<AuthResponse> {
+    const data = await call('getSessionWithToken', () =>
+      this.api.getSessionGet({ disableCookieCache: forceRefresh }, this.options(auth))
+    )
+    if (!data?.session) {
       throw new SessionError(OPENFORT_AUTH_ERROR_CODES.SESSION_EXPIRED, 'Session expired or revoked')
     }
-    return {
-      token: sessionData.session.token,
-      user: mapUser(sessionData.user),
-      session: mapSession(sessionData.session),
-    }
+    const { id, token, userId, expiresAt, createdAt, updatedAt } = data.session
+    return { token, user: mapUser(data.user), session: { id, token, userId, expiresAt, createdAt, updatedAt } }
   }
 
-  public async logout(auth: Authentication): Promise<void> {
-    return withApiError<void>(
-      async () => {
-        await this.backendApiClients.authApi.signOutPost(undefined, {
-          headers: auth.thirdPartyProvider
-            ? {
-                authorization: `Bearer ${this.publishableKey}`,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-player-token': auth.token,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-auth-provider': auth.thirdPartyProvider,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-token-type': auth.thirdPartyTokenType,
-              }
-            : this.buildAuthHeaders(auth.token),
-        })
-      },
-      { context: 'logout' }
-    )
+  async logout(auth: Authentication): Promise<void> {
+    // Logging out before initialization only clears a restored local session.
+    if (!this.context.initialized) return
+    await call('logout', () => this.api.signOutPost(undefined, this.options(auth)))
   }
 
-  public async getUser(auth: Authentication) {
+  getUser(auth: Authentication) {
     return withApiError(
       async () => {
-        const response = await this.backendApiClients.userApi.meV2({
-          headers: auth.thirdPartyProvider
-            ? {
-                authorization: `Bearer ${this.publishableKey}`,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-player-token': auth.token,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-auth-provider': auth.thirdPartyProvider,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-token-type': auth.thirdPartyTokenType,
-              }
-            : this.buildAuthHeaders(auth.token),
-        })
-        const userData = response.data as unknown as User
-        return mapUser(userData)
+        const { data } = await this.context.clients.userApi.meV2(this.options(auth))
+        return mapUser(data as unknown as User)
       },
       { context: 'getUser' }
     )
   }
 
-  public async linkOAuth(
+  async linkOAuth(
     auth: Authentication,
     provider: OAuthProvider,
     redirectTo: string,
     options?: InitializeOAuthOptions
   ): Promise<string> {
-    const skipBrowserRedirect = options?.skipBrowserRedirect ?? false
-    const request: { linkSocialPostRequest: LinkSocialPostRequest } = {
-      linkSocialPostRequest: {
-        provider,
-        callbackURL: redirectTo,
-        scopes: options?.scopes?.split(' '),
-        disableRedirect: skipBrowserRedirect,
-      },
-    }
-    const result = await withApiError(
-      async () =>
-        this.backendApiClients.authApi.linkSocialPost(request, {
-          headers: auth.thirdPartyProvider
-            ? {
-                authorization: `Bearer ${this.publishableKey}`,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-player-token': auth.token,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-auth-provider': auth.thirdPartyProvider,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-token-type': auth.thirdPartyTokenType,
-              }
-            : this.buildAuthHeaders(auth.token),
-        }),
-      { context: 'linkOAuth' }
+    const linkSocialPostRequest = socialRequest(provider, redirectTo, options)
+    const { url } = await call('linkOAuth', () =>
+      this.api.linkSocialPost({ linkSocialPostRequest }, this.options(auth))
     )
-
-    if (typeof window !== 'undefined' && !skipBrowserRedirect && result.data.url) {
-      window.location.assign(result.data.url)
-    }
-    return result.data.url || ''
+    if (typeof window !== 'undefined' && !linkSocialPostRequest.disableRedirect && url) window.location.assign(url)
+    return url || ''
   }
 
-  public async unlinkOAuth(provider: OAuthProvider, auth: Authentication) {
-    const request: Parameters<typeof this.backendApiClients.authApi.unlinkAccountPost>[0] = {
-      unlinkAccountPostRequest: {
-        providerId: provider,
-      },
-    }
-    return withApiError(
-      async () => {
-        const response = await this.backendApiClients.authApi.unlinkAccountPost(request, {
-          headers: auth.thirdPartyProvider
-            ? {
-                authorization: `Bearer ${this.publishableKey}`,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-player-token': auth.token,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-auth-provider': auth.thirdPartyProvider,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-token-type': auth.thirdPartyTokenType,
-              }
-            : this.buildAuthHeaders(auth.token),
-        })
-        return response.data
-      },
-      { context: 'unlinkOAuth' }
+  unlinkOAuth(providerId: OAuthProvider, auth: Authentication) {
+    return call('unlinkOAuth', () =>
+      this.api.unlinkAccountPost({ unlinkAccountPostRequest: { providerId } }, this.options(auth))
     )
   }
 
-  public async addEmail(email: string, callbackURL: string, auth: Authentication) {
-    return withApiError(
-      async () => {
-        const response = await this.backendApiClients.authApi.changeEmailPost(
-          {
-            changeEmailPostRequest: {
-              newEmail: email,
-              callbackURL,
-            },
-          },
-          {
-            headers: auth.thirdPartyProvider
-              ? {
-                  authorization: `Bearer ${this.publishableKey}`,
-                  // eslint-disable-next-line @typescript-eslint/naming-convention
-                  'x-player-token': auth.token,
-                  // eslint-disable-next-line @typescript-eslint/naming-convention
-                  'x-auth-provider': auth.thirdPartyProvider,
-                  // eslint-disable-next-line @typescript-eslint/naming-convention
-                  'x-token-type': auth.thirdPartyTokenType,
-                }
-              : this.buildAuthHeaders(auth.token),
-          }
-        )
-        return response.data
-      },
-      { context: 'addEmail' }
+  addEmail(newEmail: string, callbackURL: string, auth: Authentication) {
+    return call('addEmail', () =>
+      this.api.changeEmailPost({ changeEmailPostRequest: { newEmail, callbackURL } }, this.options(auth))
     )
   }
 
-  public async unlinkWallet(address: string, chainId: number, auth: Authentication) {
-    const request = {
-      linkSiweUnlinkPostRequest: {
-        walletAddress: address,
-        chaindId: chainId,
-      },
-    }
-    return withApiError(
-      async () => {
-        const authPlayerResponse = await this.backendApiClients.authApi.linkSiweUnlinkPost(request, {
-          headers: auth.thirdPartyProvider
-            ? {
-                authorization: `Bearer ${this.publishableKey}`,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-player-token': auth.token,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-auth-provider': auth.thirdPartyProvider,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-token-type': auth.thirdPartyTokenType,
-              }
-            : this.buildAuthHeaders(auth.token),
-        })
-        return authPlayerResponse.data
-      },
-      { context: 'unlinkWallet' }
-    )
+  unlinkWallet(walletAddress: string, chainId: number, auth: Authentication) {
+    // Preserve the wire spelling used by existing clients.
+    const linkSiweUnlinkPostRequest = { walletAddress, chaindId: chainId }
+    return call('unlinkWallet', () => this.api.linkSiweUnlinkPost({ linkSiweUnlinkPostRequest }, this.options(auth)))
   }
 
-  public async linkWallet(
+  linkWallet(
     signature: string,
     message: string,
     walletClientType: string,
     connectorType: string,
-    address: string,
+    walletAddress: string,
     chainId: number,
     auth: Authentication
   ) {
-    const request = {
-      siweVerifyPostRequest: {
-        signature,
-        message,
-        walletAddress: address,
-        chainId,
-        walletClientType,
-        connectorType,
-      },
-    }
-    return withApiError(
-      async () => {
-        const response = await this.backendApiClients.authApi.linkSiweVerifyPost(request, {
-          headers: auth.thirdPartyProvider
-            ? {
-                authorization: `Bearer ${this.publishableKey}`,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-player-token': auth.token,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-auth-provider': auth.thirdPartyProvider,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-token-type': auth.thirdPartyTokenType,
-              }
-            : this.buildAuthHeaders(auth.token),
-        })
-        return response.data
-      },
-      { context: 'linkWallet' }
+    return call('linkWallet', () =>
+      this.api.linkSiweVerifyPost(
+        {
+          siweVerifyPostRequest: { signature, message, walletAddress, chainId, walletClientType, connectorType },
+        },
+        this.options(auth)
+      )
     )
   }
 
-  public async requestEmailOTP(email: string, type: 'sign-in' | 'email-verification'): Promise<void> {
-    const request = {
-      emailOtpSendVerificationOtpPostRequest: {
-        email,
-        type,
-      },
-    }
-
-    await withApiError(
-      async () => {
-        const response = await this.backendApiClients.authApi.emailOtpSendVerificationOtpPost(request, {
-          headers: {
-            'x-project-key': `${this.publishableKey}`,
-          },
-        })
-        return response.data
-      },
-      { context: 'requestEmailOTP' }
+  async requestEmailOTP(email: string, type: 'sign-in' | 'email-verification'): Promise<void> {
+    await call('requestEmailOTP', () =>
+      this.api.emailOtpSendVerificationOtpPost(
+        { emailOtpSendVerificationOtpPostRequest: { email, type } },
+        this.options()
+      )
     )
   }
 
-  public async verifyEmailOtp(email: string, otp: string, anonymousAuthToken?: string): Promise<void> {
-    await withApiError(
-      async () => {
-        const response = await this.backendApiClients.authApi.emailOtpVerifyEmailPost(
-          {
-            emailOtpVerifyEmailPostRequest: {
-              email,
-              otp,
-            },
-          },
-          {
-            headers: this.buildAuthHeaders(anonymousAuthToken),
-          }
-        )
-        return response.data
-      },
-      { context: 'verifyEmailOtp' }
+  async verifyEmailOtp(email: string, otp: string): Promise<void> {
+    await call('verifyEmailOtp', () =>
+      this.api.emailOtpVerifyEmailPost({ emailOtpVerifyEmailPostRequest: { email, otp } }, this.options())
     )
   }
 
-  public async loginWithEmailOTP(email: string, otp: string, anonymousAuthToken?: string): Promise<AuthResponse> {
-    return await withApiError<AuthResponse>(
-      async () => {
-        const response = await this.backendApiClients.authApi.signInEmailOtpPost(
-          {
-            signInEmailOtpPostRequest: {
-              email,
-              otp,
-            },
-          },
-          {
-            headers: this.buildAuthHeaders(anonymousAuthToken),
-          }
-        )
-        const data = response.data
-        return {
-          token: await this.sessionToken(data.token),
-          user: mapUser(data.user),
-        }
-      },
-      { context: 'loginWithEmailOTP' }
+  loginWithEmailOTP(email: string, otp: string) {
+    return this.login('loginWithEmailOTP', () =>
+      this.api.signInEmailOtpPost({ signInEmailOtpPostRequest: { email, otp } }, this.options())
     )
   }
 
-  public async requestPhoneOtp(phoneNumber: string): Promise<void> {
-    const request = {
-      phoneNumberSendOtpPostRequest: {
-        phoneNumber,
-      },
-    }
-
-    await withApiError(
-      async () => {
-        const response = await this.backendApiClients.authApi.phoneNumberSendOtpPost(request, {
-          headers: {
-            'x-project-key': `${this.publishableKey}`,
-          },
-        })
-        return response.data
-      },
-      { context: 'requestPhoneOtp' }
+  async requestPhoneOtp(phoneNumber: string): Promise<void> {
+    await call('requestPhoneOtp', () =>
+      this.api.phoneNumberSendOtpPost({ phoneNumberSendOtpPostRequest: { phoneNumber } }, this.options())
     )
   }
 
-  public async loginWithSMSOTP(phoneNumber: string, code: string): Promise<AuthResponse> {
-    return await withApiError<AuthResponse>(
-      async () => {
-        const response = await this.backendApiClients.authApi.phoneNumberVerifyPost(
-          {
-            phoneNumberVerifyPostRequest: {
-              code,
-              phoneNumber,
-            },
-          },
-          {
-            headers: {
-              'x-project-key': `${this.publishableKey}`,
-            },
-          }
-        )
-        const data = response.data as AuthResponse & {
-          user: User
-          status: boolean
-        }
-        return {
-          token: await this.sessionToken(data.token),
-          user: mapUser(data.user),
-        }
-      },
-      { context: 'loginWithSMSOTP' }
+  loginWithSMSOTP(phoneNumber: string, code: string) {
+    return this.login('loginWithSMSOTP', () =>
+      this.api.phoneNumberVerifyPost({ phoneNumberVerifyPostRequest: { code, phoneNumber } }, this.options())
     )
   }
 
-  public async linkSMSOTP(phoneNumber: string, code: string, auth: Authentication): Promise<AuthResponse> {
-    return await withApiError<AuthResponse>(
-      async () => {
-        const response = await this.backendApiClients.authApi.phoneNumberVerifyPost(
-          {
-            phoneNumberVerifyPostRequest: {
-              code,
-              phoneNumber,
-              updatePhoneNumber: true,
-            },
-          },
-          {
-            headers: {
-              authorization: `Bearer ${auth.token}`,
-              'x-project-key': `${this.publishableKey}`,
-            },
-          }
-        )
-        const data = response.data as AuthResponse & {
-          user: User
-          status: boolean
-        }
-        return {
-          token: await this.sessionToken(data.token),
-          user: mapUser(data.user),
-        }
-      },
-      { context: 'linkSMSOTP' }
-    )
-  }
-
-  private async getSessionWithToken(auth: Authentication, forceRefresh?: boolean): Promise<GetSessionGet200Response> {
-    return await withApiError<GetSessionGet200Response>(
-      async () => {
-        const response = await this.backendApiClients.authApi.getSessionGet(
-          {
-            disableCookieCache: forceRefresh,
-          },
-          {
-            headers: auth.thirdPartyProvider
-              ? {
-                  authorization: `Bearer ${this.publishableKey}`,
-                  // eslint-disable-next-line @typescript-eslint/naming-convention
-                  'x-player-token': auth.token,
-                  // eslint-disable-next-line @typescript-eslint/naming-convention
-                  'x-auth-provider': auth.thirdPartyProvider,
-                  // eslint-disable-next-line @typescript-eslint/naming-convention
-                  'x-token-type': auth.thirdPartyTokenType,
-                }
-              : this.buildAuthHeaders(auth.token),
-          }
-        )
-        return response.data
-      },
-      { context: 'getSessionWithToken' }
+  linkSMSOTP(phoneNumber: string, code: string, auth: Authentication) {
+    return this.login('linkSMSOTP', () =>
+      this.api.phoneNumberVerifyPost(
+        { phoneNumberVerifyPostRequest: { code, phoneNumber, updatePhoneNumber: true } },
+        { headers: { authorization: `Bearer ${auth.token}`, 'x-project-key': this.publishableKey } }
+      )
     )
   }
 }

@@ -1,3 +1,4 @@
+import { webcrypto } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   PasskeyCreationFailedError,
@@ -24,6 +25,7 @@ describe('PasskeyHandler', () => {
   })
 
   afterEach(() => {
+    vi.unstubAllGlobals()
     Object.defineProperty(globalThis.navigator, 'credentials', {
       value: originalCredentials,
       configurable: true,
@@ -39,6 +41,37 @@ describe('PasskeyHandler', () => {
     it('varies between calls', () => {
       const names = new Set(Array.from({ length: 50 }, () => PasskeyHandler.randomPasskeyName()))
       expect(names.size).toBeGreaterThan(1)
+    })
+  })
+
+  describe('PRF output', () => {
+    beforeEach(() => vi.stubGlobal('crypto', webcrypto))
+
+    it('uses the exact view returned by the authenticator, including its byte offset', async () => {
+      const first = crypto.getRandomValues(new Uint8Array(48)).subarray(8, 40)
+      const credential = {
+        rawId: new Uint8Array(1).buffer,
+        getClientExtensionResults: () => ({ prf: { results: { first } } }),
+      }
+      const get = vi.fn().mockResolvedValue(credential)
+      const create = vi.fn().mockResolvedValue(credential)
+      stubCredentials({ create, get })
+      const handler = new PasskeyHandler({ timeoutMs: 1000 })
+      const created = await handler.createPasskey({ id: 'device', seed: 'user' })
+      const derived = await handler.deriveAndExportKey({ id: created.id, seed: 'user' })
+      expect(create.mock.calls[0]?.[0].publicKey.timeout).toBe(1000)
+      expect(get.mock.calls[0]?.[0].publicKey).not.toHaveProperty('timeout')
+      expect(derived === created.key && derived === Buffer.from(first).toString('base64url')).toBe(true)
+    })
+
+    it('rejects invalid key lengths before returning key material', async () => {
+      const first = new Uint8Array(22)
+      stubCredentials({
+        get: vi.fn().mockResolvedValue({ getClientExtensionResults: () => ({ prf: { results: { first } } }) }),
+      })
+      await expect(new PasskeyHandler().deriveAndExportKey({ id: 'AQ', seed: 'user' })).rejects.toMatchObject({
+        name: 'DataError',
+      })
     })
   })
 

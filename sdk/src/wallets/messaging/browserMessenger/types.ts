@@ -1,59 +1,30 @@
 import type CallOptions from './CallOptions'
-import type ErrorCodeObj from './ErrorCodeObj'
 import type namespace from './namespace'
-import type Reply from './Reply'
 
-type ExtractValueFromReply<R> = R extends Reply ? Awaited<R['value']> : R
+export type Methods = Record<string, (...args: never[]) => unknown>
 
-/**
- * An object representing methods exposed by the remote but that can be called
- * locally.
- */
 export type RemoteProxy<TMethods extends Methods = Methods> = {
-  [K in keyof TMethods]: TMethods[K] extends (...args: infer A) => infer R
-    ? (...args: [...A, CallOptions?]) => Promise<ExtractValueFromReply<Awaited<R>>>
-    : TMethods[K] extends Methods
-      ? RemoteProxy<TMethods[K]>
-      : never
+  [K in keyof TMethods]: (
+    ...args: [...Parameters<TMethods[K]>, CallOptions?]
+  ) => Promise<Awaited<ReturnType<TMethods[K]>>>
 }
 
-/**
- * An object representing the connection as a result of calling connect().
- */
 export type Connection<TMethods extends Methods = Methods> = {
-  /**
-   * A promise which will be resolved once the connection has been established.
-   */
   promise: Promise<RemoteProxy<TMethods>>
-  /**
-   * A method that, when called, will disconnect any communication.
-   * You may call this even before a connection has been established.
-   *
-   * Pass `false` to tear down locally WITHOUT sending a DESTROY message to
-   * the other participant. Use this when the remote must stay connectable —
-   * e.g. a React Native WebView child page that cannot be reloaded: a
-   * DESTROY makes it remove its message listeners permanently, so every
-   * later handshake against it times out.
-   */
+  // A native WebView must keep its listeners across local retries. Sending
+  // DESTROY would make future handshakes fail until the WebView reloads.
   destroy: (notifyRemote?: boolean) => void
 }
 
-/**
- * Methods to expose to the remote window. May contain nested objects
- * with methods as well.
- */
-export type Methods = {
-  [index: string]: Methods | ((...args: any[]) => any)
-}
-
-/**
- * An array of path segments (object property keys) to use to find a method
- * within a Methods object. We avoid using a period-delimited string because
- * property names can have periods in them which could cause issues.
- */
 export type MethodPath = string[]
 
-export type ErrorCode = (typeof ErrorCodeObj)[keyof typeof ErrorCodeObj]
+export type ErrorCode =
+  | 'CONNECTION_DESTROYED'
+  | 'CONNECTION_TIMEOUT'
+  | 'INVALID_ARGUMENT'
+  | 'METHOD_CALL_TIMEOUT'
+  | 'METHOD_NOT_FOUND'
+  | 'TRANSMISSION_FAILED'
 
 export type SerializedError = {
   name: string
@@ -76,7 +47,7 @@ export type SynMessage = MessageBase & {
 
 export type Ack1Message = MessageBase & {
   type: 'ACK1'
-  // TODO: Used for backward-compatibility. Remove in next major version.
+  // Empty for the SDK, which does not expose methods to the iframe.
   methodPaths: MethodPath[]
 }
 
