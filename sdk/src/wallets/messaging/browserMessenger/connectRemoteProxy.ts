@@ -3,7 +3,6 @@ import CallOptions from './CallOptions'
 import { deserializeError } from './errorSerialization'
 import { isReplyMessage } from './guards'
 import type Messenger from './messengers/Messenger'
-import { formatMethodPath } from './methodSerialization'
 import namespace from './namespace'
 import PenpalError from './PenpalError'
 import type { CallMessage, Log, Message, MethodPath, Methods, RemoteProxy } from './types'
@@ -15,63 +14,15 @@ type ReplyHandler = {
   timeoutId?: ReturnType<typeof setTimeout>
 }
 
-const methodsToTreatAsNative = new Set(['apply', 'call', 'bind'])
-
-const createRemoteProxy = (
-  callback: (path: MethodPath, args: unknown[]) => void,
-  log?: Log,
-  path: MethodPath = []
-): Methods =>
-  new Proxy(
-    path.length
-      ? () => {
-          // Intentionally empty
-        }
-      : Object.create(null),
-    {
-      get(target, prop: string) {
-        // If a promise is resolved with this proxy object, the JavaScript
-        // runtime will look for a `then` property on this object to determine
-        // if it should be treated as a promise (to support promise chaining).
-        // If we don't return undefined here, the JavaScript runtime will treat
-        // this object as a promise and attempt to call `then`, which will
-        // then send a call message to the remote. This is not what we want.
-        if (prop === 'then') {
-          return undefined
-        }
-
-        // Because we're using a proxy and because Penpal supports developers
-        // exposing nested methods, we have a predicament. If a developer
-        // calls, for example, remote.auth.apply(), are they
-        // attempting to call a nested apply() method that a developer has
-        // explicitly exposed from the remote? Could they instead be attempting
-        // to call Function.prototype.apply() on the remote.auth() method?
-        // Without the remote telling the local Penpal which methods the
-        // developer has exposed, it has no way of knowing (and the main reason
-        // we use a proxy is so that Penpal doesn't have to communicate which
-        // methods are exposed). So, we treat certain methods as native methods
-        // and return the native method rather than a proxy. The downside of
-        // this is that if a developer has explicitly exposed a nested method
-        // with the same name as one of these native method names, the developer
-        // will be unable to call the exposed remote method because they will
-        // be calling the method on the Function prototype instead.
-        if (path.length && methodsToTreatAsNative.has(prop)) {
-          return Reflect.get(target, prop)
-        }
-
-        return createRemoteProxy(callback, log, [...path, prop])
-      },
-      apply(_target, _thisArg, args) {
-        return callback(path, args)
-      },
-    }
-  )
+// The iframe exposes a flat set of methods. Hide 'then' so resolving a
+// promise with this proxy cannot accidentally send an RPC.
+const createRemoteProxy = (invoke: (path: MethodPath, args: unknown[]) => Promise<unknown>): Methods =>
+  new Proxy(Object.create(null), {
+    get: (_, method: string) => (method === 'then' ? undefined : (...args: unknown[]) => invoke([method], args)),
+  })
 
 const getDestroyedConnectionMethodCallError = (methodPath: MethodPath) =>
-  new PenpalError(
-    'CONNECTION_DESTROYED',
-    `Method call ${formatMethodPath(methodPath)}() failed due to destroyed connection`
-  )
+  new PenpalError('CONNECTION_DESTROYED', `Method call ${methodPath.join('.')}() failed due to destroyed connection`)
 
 /**
  * Creates a proxy. When methods are called on the proxy, a "call" message will
@@ -103,7 +54,7 @@ const connectRemoteProxy = <TMethods extends Methods>(
     // call leaves its timer pending until expiry (firing harmlessly against an
     // already-settled promise, but leaking a timer for up to `timeout` ms).
     clearTimeout(replyHandler.timeoutId)
-    log?.(`Received ${formatMethodPath(replyHandler.methodPath)}() call`, message)
+    log?.(`Received ${replyHandler.methodPath.join('.')}() call`)
 
     if (isError) {
       replyHandler.reject(isSerializedErrorInstance ? deserializeError(value) : value)
@@ -137,7 +88,7 @@ const connectRemoteProxy = <TMethods extends Methods>(
               reject(
                 new PenpalError(
                   'METHOD_CALL_TIMEOUT',
-                  `Method call ${formatMethodPath(methodPath)}() timed out after ${timeout}ms`
+                  `Method call ${methodPath.join('.')}() timed out after ${timeout}ms`
                 )
               )
             }, timeout)
@@ -159,13 +110,13 @@ const connectRemoteProxy = <TMethods extends Methods>(
           methodPath,
           args: argsWithoutOptions,
         }
-        log?.(`Sending ${formatMethodPath(methodPath)}() call`, callMessage)
+        log?.(`Sending ${methodPath.join('.')}() call`)
         messenger.sendMessage(callMessage, transferables)
       } catch (error) {
         reject(new PenpalError('TRANSMISSION_FAILED', (error as Error).message))
       }
     })
-  }, log) as RemoteProxy<TMethods>
+  }) as RemoteProxy<TMethods>
 
   const destroy = () => {
     isDestroyed = true

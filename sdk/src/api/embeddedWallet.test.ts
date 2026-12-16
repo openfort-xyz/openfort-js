@@ -39,13 +39,7 @@ vi.mock('../core/errors/sentry', () => ({
     captureException: vi.fn(),
   },
 }))
-vi.mock('../core/config/config', () => ({
-  SDKConfiguration: {
-    getInstance: vi.fn(),
-  },
-}))
 
-import { SDKConfiguration } from '../core/config/config'
 import { EmbeddedSigner } from '../wallets/embedded'
 import { signMessage } from '../wallets/evm/walletHelpers'
 
@@ -64,25 +58,23 @@ function makeApi(storage: IStorage = makeStorage()) {
     vi.fn().mockResolvedValue(undefined),
     vi.fn().mockResolvedValue(undefined),
     eventEmitter,
-    {} as any
+    {} as any,
+    {
+      clients: {},
+      configuration: {
+        iframeUrl: 'https://iframe.test/',
+        backendUrl: 'https://api.test',
+        shieldUrl: 'https://shield.test',
+        baseConfiguration: { publishableKey: 'pk_test_xyz' },
+        shieldConfiguration: { shieldPublishableKey: 'shield_test_xyz' },
+      },
+    } as never
   )
   return { api, storage, eventEmitter }
 }
 
-function stubConfiguration() {
-  vi.mocked(SDKConfiguration.getInstance).mockReturnValue({
-    iframeUrl: 'https://iframe.test/',
-    backendUrl: 'https://api.test',
-    shieldUrl: 'https://shield.test',
-    baseConfiguration: { publishableKey: 'pk_test_xyz' },
-    shieldConfiguration: { shieldPublishableKey: 'shield_test_xyz' },
-    nativeAppIdentifier: undefined,
-  } as any)
-}
-
 beforeEach(() => {
   vi.clearAllMocks()
-  stubConfiguration()
   document.getElementById('openfort-iframe')?.remove()
 })
 

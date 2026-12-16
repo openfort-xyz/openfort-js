@@ -1,4 +1,5 @@
 import { defineConfig } from 'vitest/config'
+import { version } from './package.json'
 
 // Deliberately no alias or path-mapping layer. `sdk/tsconfig.json` declares no
 // `baseUrl` and no `paths`, and every intra-package import is relative, so
@@ -6,6 +7,7 @@ import { defineConfig } from 'vitest/config'
 // resolution here that the build does not have would let a test pass against a
 // module graph consumers never get.
 export default defineConfig({
+  define: { __SDK_VERSION__: JSON.stringify(version) },
   test: {
     globals: true,
     environment: 'jsdom',

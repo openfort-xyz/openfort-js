@@ -4,7 +4,7 @@ import { type IStorage, StorageKeys } from './istorage'
 import { LazyStorage } from './lazyStorage'
 
 const TEST_PUBLISHABLE_KEY = 'pk_test_12345'
-// ScopedStorage derives scope by removing the 'pk_test_' prefix (8 chars) and taking first 8 chars
+// LazyStorage derives scope by removing the 'pk_test_' prefix (8 chars) and taking first 8 chars
 const SCOPE = TEST_PUBLISHABLE_KEY.substring(8).substring(0, 8)
 
 const scopedKey = (key: StorageKeys | string) => `${SCOPE}.${key}`
@@ -56,7 +56,7 @@ describe('LazyStorage', () => {
     it('should return null for non-existent keys', async () => {
       const storage = new LazyStorage(TEST_PUBLISHABLE_KEY)
 
-      const value = await storage.get(StorageKeys.SESSION)
+      const value = await storage.get(StorageKeys.TEST)
 
       expect(value).toBeNull()
     })
@@ -70,7 +70,7 @@ describe('LazyStorage', () => {
       }
       const storage = new LazyStorage(TEST_PUBLISHABLE_KEY, customStorage)
 
-      const value = await storage.get(StorageKeys.CONFIGURATION)
+      const value = await storage.get(StorageKeys.ACCOUNT)
 
       expect(value).toBe('custom-value')
     })
@@ -96,7 +96,7 @@ describe('LazyStorage', () => {
       const storage = new LazyStorage(TEST_PUBLISHABLE_KEY, customStorage)
 
       await storage.get(StorageKeys.AUTHENTICATION)
-      await storage.get(StorageKeys.SESSION)
+      await storage.get(StorageKeys.TEST)
 
       // Custom storage should be used, not created twice
       expect(customStorage.get).toHaveBeenCalledTimes(2)
@@ -121,29 +121,29 @@ describe('LazyStorage', () => {
       }
       const storage = new LazyStorage(TEST_PUBLISHABLE_KEY, customStorage)
 
-      storage.save(StorageKeys.CONFIGURATION, 'config-data')
+      storage.save(StorageKeys.ACCOUNT, 'config-data')
 
-      expect(customStorage.save).toHaveBeenCalledWith(scopedKey(StorageKeys.CONFIGURATION), 'config-data')
+      expect(customStorage.save).toHaveBeenCalledWith(scopedKey(StorageKeys.ACCOUNT), 'config-data')
     })
 
     it('should overwrite existing values', () => {
       const storage = new LazyStorage(TEST_PUBLISHABLE_KEY)
-      localStorage.setItem(scopedKey(StorageKeys.SESSION), 'old-session')
+      localStorage.setItem(scopedKey(StorageKeys.TEST), 'old-session')
 
-      storage.save(StorageKeys.SESSION, 'new-session')
+      storage.save(StorageKeys.TEST, 'new-session')
 
-      expect(localStorage.getItem(scopedKey(StorageKeys.SESSION))).toBe('new-session')
+      expect(localStorage.getItem(scopedKey(StorageKeys.TEST))).toBe('new-session')
     })
 
     it('should handle multiple save operations', () => {
       const storage = new LazyStorage(TEST_PUBLISHABLE_KEY)
 
       storage.save(StorageKeys.AUTHENTICATION, 'token-1')
-      storage.save(StorageKeys.SESSION, 'session-1')
+      storage.save(StorageKeys.TEST, 'session-1')
       storage.save(StorageKeys.ACCOUNT, 'account-1')
 
       expect(localStorage.getItem(scopedKey(StorageKeys.AUTHENTICATION))).toBe('token-1')
-      expect(localStorage.getItem(scopedKey(StorageKeys.SESSION))).toBe('session-1')
+      expect(localStorage.getItem(scopedKey(StorageKeys.TEST))).toBe('session-1')
       expect(localStorage.getItem(scopedKey(StorageKeys.ACCOUNT))).toBe('account-1')
     })
   })
@@ -167,9 +167,9 @@ describe('LazyStorage', () => {
       }
       const storage = new LazyStorage(TEST_PUBLISHABLE_KEY, customStorage)
 
-      storage.remove(StorageKeys.SESSION)
+      storage.remove(StorageKeys.TEST)
 
-      expect(customStorage.remove).toHaveBeenCalledWith(scopedKey(StorageKeys.SESSION))
+      expect(customStorage.remove).toHaveBeenCalledWith(scopedKey(StorageKeys.TEST))
     })
 
     it('should not throw when removing non-existent key', () => {
@@ -181,13 +181,13 @@ describe('LazyStorage', () => {
     it('should handle removing all keys', () => {
       const storage = new LazyStorage(TEST_PUBLISHABLE_KEY)
       localStorage.setItem(scopedKey(StorageKeys.AUTHENTICATION), 'token')
-      localStorage.setItem(scopedKey(StorageKeys.SESSION), 'session')
+      localStorage.setItem(scopedKey(StorageKeys.TEST), 'session')
 
       storage.remove(StorageKeys.AUTHENTICATION)
-      storage.remove(StorageKeys.SESSION)
+      storage.remove(StorageKeys.TEST)
 
       expect(localStorage.getItem(scopedKey(StorageKeys.AUTHENTICATION))).toBeNull()
-      expect(localStorage.getItem(scopedKey(StorageKeys.SESSION))).toBeNull()
+      expect(localStorage.getItem(scopedKey(StorageKeys.TEST))).toBeNull()
     })
   })
 
@@ -195,16 +195,14 @@ describe('LazyStorage', () => {
     it('should remove all Openfort keys from localStorage', () => {
       const storage = new LazyStorage(TEST_PUBLISHABLE_KEY)
       localStorage.setItem(scopedKey(StorageKeys.AUTHENTICATION), 'token')
-      localStorage.setItem(scopedKey(StorageKeys.SESSION), 'session')
+      localStorage.setItem(scopedKey(StorageKeys.TEST), 'session')
       localStorage.setItem(scopedKey(StorageKeys.ACCOUNT), 'account')
-      localStorage.setItem(scopedKey(StorageKeys.CONFIGURATION), 'config')
 
       storage.flush()
 
       expect(localStorage.getItem(scopedKey(StorageKeys.AUTHENTICATION))).toBeNull()
-      expect(localStorage.getItem(scopedKey(StorageKeys.SESSION))).toBeNull()
+      expect(localStorage.getItem(scopedKey(StorageKeys.TEST))).toBeNull()
       expect(localStorage.getItem(scopedKey(StorageKeys.ACCOUNT))).toBeNull()
-      expect(localStorage.getItem(scopedKey(StorageKeys.CONFIGURATION))).toBeNull()
     })
 
     it('should remove all scoped keys from custom storage on flush', () => {
@@ -311,14 +309,14 @@ describe('LazyStorage', () => {
       const storage = new LazyStorage(TEST_PUBLISHABLE_KEY, customStorage)
 
       storage.save(StorageKeys.AUTHENTICATION, 'token')
-      storage.remove(StorageKeys.SESSION)
+      storage.remove(StorageKeys.TEST)
       storage.flush()
 
       // save called once directly
       expect(customStorage.save).toHaveBeenCalledOnce()
       // remove: 1 explicit call + 1 per StorageKey from flush()
       expect(customStorage.remove).toHaveBeenCalledTimes(1 + Object.values(StorageKeys).length)
-      // flush() on ScopedStorage iterates keys via remove(), never calls underlying flush()
+      // flush() on LazyStorage iterates keys via remove(), never calls underlying flush()
       expect(customStorage.flush).not.toHaveBeenCalled()
     })
 
@@ -396,15 +394,15 @@ describe('LazyStorage', () => {
       const storage = new LazyStorage(TEST_PUBLISHABLE_KEY)
 
       storage.save(StorageKeys.AUTHENTICATION, 'auth-value')
-      storage.save(StorageKeys.SESSION, 'session-value')
+      storage.save(StorageKeys.TEST, 'session-value')
 
       expect(await storage.get(StorageKeys.AUTHENTICATION)).toBe('auth-value')
-      expect(await storage.get(StorageKeys.SESSION)).toBe('session-value')
+      expect(await storage.get(StorageKeys.TEST)).toBe('session-value')
 
       storage.remove(StorageKeys.AUTHENTICATION)
 
       expect(await storage.get(StorageKeys.AUTHENTICATION)).toBeNull()
-      expect(await storage.get(StorageKeys.SESSION)).toBe('session-value')
+      expect(await storage.get(StorageKeys.TEST)).toBe('session-value')
     })
   })
 })

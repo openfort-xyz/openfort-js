@@ -60,6 +60,7 @@ jobs:
         id: changesets
         uses: changesets/action@v1.9.0
         with:
+          commitMode: github-api
           publish: pnpm changeset:publish
           version: pnpm changeset:version
           commit: "chore: version package" # Default is `Version Packages`

@@ -1,5 +1,4 @@
 import type { StaticJsonRpcProvider } from '@ethersproject/providers'
-import type { IStorage } from '../../storage/istorage'
 import { JsonRpcError, RpcErrorCode } from './JsonRpcError'
 
 interface AddEthereumChainParameter {
@@ -18,7 +17,6 @@ interface AddEthereumChainParameter {
 interface AddChainParams {
   rpcProvider: StaticJsonRpcProvider
   params: any[]
-  storage: IStorage
 }
 
 const REQUIRED_CHAIN_PROPERTIES = ['chainId', 'chainName', 'nativeCurrency']
@@ -80,11 +78,7 @@ const transformChainParameter = (chainParam: any): AddEthereumChainParameter => 
   }
 }
 
-export const addEthereumChain = async ({
-  params,
-  rpcProvider,
-  storage: _storage,
-}: AddChainParams): Promise<null | boolean> => {
+export const addEthereumChain = async ({ params, rpcProvider }: AddChainParams): Promise<null | boolean> => {
   if (!params || !Array.isArray(params) || params.length === 0) {
     throw new JsonRpcError(RpcErrorCode.INVALID_PARAMS, 'Invalid parameters for wallet_addEthereumChain')
   }

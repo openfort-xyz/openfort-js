@@ -89,8 +89,7 @@ describe('AuthManager with a cookie session', () => {
         signUpEmailPost: vi.fn().mockResolvedValue({ data: { token: null, user } }),
       },
     }
-    const manager = new AuthManager()
-    manager.setBackendApiClients(backend as never, 'pk_test_placeholder', cookieSession)
+    const manager = new AuthManager({ clients: backend, configuration: { baseConfiguration, cookieSession } } as never)
     return { manager, backend }
   }
 

@@ -1,36 +1,7 @@
-import { SDKConfiguration } from '../core/config/config'
-import { isSensitiveKey, REDACTED } from './sensitiveKeys'
-
-// `debugLog` is the transport logger for the iframe RPC bridge, so objects
-// passed to it may contain sensitive fields. Console output is often
-// collected by third-party tooling, so those fields are redacted first.
-const MAX_DEPTH = 6
-
-function redact(value: unknown, depth = 0, ancestors = new WeakSet<object>()): unknown {
-  if (value === null || typeof value !== 'object') return value
-  if (depth >= MAX_DEPTH) return '[depth limit]'
-  if (ancestors.has(value)) return '[circular]'
-  // Track only the current path — entries are removed on the way back up —
-  // so an object referenced from two sibling positions is rendered in both,
-  // and only a genuine cycle is cut off.
-  ancestors.add(value)
-
-  let output: unknown
-  if (Array.isArray(value)) {
-    output = value.map((entry) => redact(entry, depth + 1, ancestors))
-  } else {
-    const copy: Record<string, unknown> = {}
-    for (const [key, entry] of Object.entries(value)) {
-      copy[key] = isSensitiveKey(key) ? REDACTED : redact(entry, depth + 1, ancestors)
-    }
-    output = copy
-  }
-  ancestors.delete(value)
-  return output
-}
+import { redact } from './sensitiveKeys'
 
 function sanitize(value: unknown): string {
-  const redacted = redact(value)
+  const redacted = redact(value, 'debug')
   let str: string
   if (typeof redacted === 'object' && redacted !== null) {
     try {
@@ -45,9 +16,14 @@ function sanitize(value: unknown): string {
   return str.replace(/[\r\n]/g, '\\n')
 }
 
+let enabled = false
+
+export function setDebug(enabledForSDK: boolean) {
+  enabled = enabledForSDK
+}
+
 export function debugLog(...args: unknown[]): void {
-  const configuration = SDKConfiguration.getInstance()
-  if (configuration?.debug) {
+  if (enabled) {
     console.log(`${new Date().toISOString()} [SDK]`, ...args.map(sanitize))
   }
 }

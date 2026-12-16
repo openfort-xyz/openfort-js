@@ -105,16 +105,10 @@ describe('ReactNativeMessenger buffered-message flush ordering', () => {
   })
 
   it('one bad buffered message must not drop the rest of the flush', async () => {
-    // Conversion/validation run before processMessage's guarded handler loop;
-    // an unguarded throw there would abort the forEach inside the microtask
-    // (unhandled rejection) and silently drop later handshake messages —
-    // stalling the connection until its 10s timeout.
     const messenger = makeMessenger()
     const received: unknown[] = []
 
-    // `penpal: 'call'` with a null methodName drives convertFromDeprecatedFormat
-    // into the call branch, where `methodName.split('.')` throws.
-    messenger.handleMessage({ penpal: 'call', id: 1, methodName: null })
+    messenger.handleMessage({ penpal: 'synAck', methodNames: [null] })
     messenger.handleMessage(deprecatedSyn)
 
     messenger.initialize({
@@ -125,8 +119,6 @@ describe('ReactNativeMessenger buffered-message flush ordering', () => {
 
     await runMicrotasks()
 
-    // The malformed first message is skipped (methodName.split throws inside
-    // conversion); the buffered SYN behind it is still delivered.
     expect(received).toHaveLength(1)
     expect(received[0]).toMatchObject({ type: 'SYN' })
   })
@@ -148,4 +140,24 @@ describe('ReactNativeMessenger buffered-message flush ordering', () => {
 
     expect(received).toHaveLength(1)
   })
+})
+
+it('matches out-of-order WebView replies to RPCs and propagates remote errors', async () => {
+  const { connect } = await import('./browserMessenger')
+  const sent: { penpal: string; id: string | number; methodName: string }[] = []
+  const messenger = new ReactNativeMessenger({ postMessage: (data) => sent.push(JSON.parse(data)) })
+  const connection = connect<{ sign: (value: string) => string }>({ messenger, timeout: 1000 })
+  messenger.handleMessage({ penpal: 'syn', participantId: '~~' })
+  messenger.handleMessage({ penpal: 'synAck', methodNames: ['sign'] })
+  const remote = await connection.promise
+  const first = remote.sign('first')
+  const second = remote.sign('second')
+  const calls = sent.filter((msg) => msg.penpal === 'call')
+  expect(calls.map((msg) => msg.methodName)).toEqual(['sign', 'sign'])
+  expect(calls[0]?.id).not.toEqual(calls[1]?.id)
+  messenger.handleMessage({ penpal: 'reply', id: calls[1]?.id, resolution: 'rejected', returnValue: 'failed' })
+  messenger.handleMessage({ penpal: 'reply', id: calls[0]?.id, resolution: 'fulfilled', returnValue: 'done' })
+  await expect(first).resolves.toBe('done')
+  await expect(second).rejects.toBe('failed')
+  connection.destroy(false)
 })

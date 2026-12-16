@@ -26,11 +26,11 @@ beforeEach(() => {
 function makeOpenfort() {
   // Bound in the constructor, so the spy has to exist before construction.
   vi.spyOn(Openfort.prototype, 'validateAndRefreshToken').mockResolvedValue(undefined)
-  vi.spyOn(Openfort.prototype as any, 'ensureInitialized').mockResolvedValue(undefined)
+  vi.spyOn(Openfort.prototype, 'waitForInitialization').mockResolvedValue(undefined)
 
   const openfort = new Openfort({ baseConfiguration: { publishableKey: 'pk_test_fake' } })
   const signer = { sign: vi.fn().mockResolvedValue(SIGNATURE) }
-  ;((openfort as any).embeddedWalletInstance as any).signer = signer
+  ;(openfort.embeddedWallet as any).signer = signer
 
   const signedMessages = vi.fn()
   openfort.eventEmitter.on(OpenfortEvents.ON_SIGNED_MESSAGE, signedMessages)

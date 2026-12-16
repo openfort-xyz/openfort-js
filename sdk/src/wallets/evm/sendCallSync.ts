@@ -1,31 +1,19 @@
 import type { StaticJsonRpcProvider } from '@ethersproject/providers'
-import type { BackendApiClients } from '@openfort/openapi-clients'
-import type { Account } from '../../core/configuration/account'
-import type { Authentication } from '../../core/configuration/authentication'
-import { withApiError } from '../../core/errors/withApiError'
 import {
   AccountTypeEnum,
-  type Interaction,
   type TransactionReceipt,
   type TransactionResponse,
   type TransactionType,
 } from '../../types/types'
 import { prepareAndSignAuthorization, serializeSignedAuthorization } from '../../utils/authorization'
-import type { Signer } from '../isigner'
+import { backendCall, interactions, requestOptions, type SigningContext, signHash } from './backend'
 import { isDelegatedTo } from './delegation'
 import { JsonRpcError, RpcErrorCode } from './JsonRpcError'
 
-type WalletSendCallsParams = {
-  signer: Signer
-  backendClient: BackendApiClients
-  account: Account
-  authentication: Authentication
+type WalletSendCallsParams = SigningContext & {
   rpcProvider: StaticJsonRpcProvider
-  feeSponsorshipId?: string
   params: any[]
 }
-
-type RawCall = { data?: `0x${string}`; to?: `0x${string}`; value?: bigint }
 
 // The signature endpoint holds the connection until the transaction reaches a
 // terminal state on-chain, so it needs a budget sized to block inclusion under
@@ -59,62 +47,6 @@ const convertToTransactionReceipt = (
   } as TransactionReceipt<string, number, 'success' | 'reverted', TransactionType>
 }
 
-const buildOpenfortTransactions = async (
-  calls: RawCall[],
-  backendApiClients: BackendApiClients,
-  account: Account,
-  authentication: Authentication,
-  feeSponsorshipId?: string,
-  signedAuthorization?: string
-): Promise<TransactionResponse> => {
-  const interactions: Interaction[] = calls.map((call) => {
-    if (!call.to) {
-      throw new JsonRpcError(RpcErrorCode.INVALID_PARAMS, 'wallet_sendCalls requires a "to" field')
-    }
-    return {
-      to: String(call.to),
-      data: call.data ? String(call.data) : undefined,
-      value: call.value ? String(call.value) : undefined,
-    }
-  })
-
-  return withApiError<TransactionResponse>(
-    async () => {
-      const response = await backendApiClients.transactionsApi.createTransactionV2(
-        {
-          createTransactionRequestV2: {
-            accountId: account.id,
-            feeSponsorshipId,
-            authorization: signedAuthorization,
-            chainId: account.chainId!,
-            calls: interactions,
-          },
-        },
-        {
-          headers: authentication.thirdPartyProvider
-            ? {
-                authorization: `Bearer ${backendApiClients.config.backend.accessToken}`,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-player-token': authentication.token,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-auth-provider': authentication.thirdPartyProvider,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-token-type': authentication.thirdPartyTokenType,
-              }
-            : {
-                authorization: `Bearer ${authentication.token}`,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-project-key': String(backendApiClients.config.backend.accessToken),
-              },
-        }
-      )
-      return response.data as TransactionResponse
-      // eslint-disable-next-line @typescript-eslint/naming-convention
-    },
-    { context: 'operation' }
-  )
-}
-
 /**
  * Whether the EOA is already delegated on-chain to the expected implementation.
  *
@@ -144,18 +76,11 @@ async function isDelegatedToImplementation(
   }
 }
 
-export const sendCallsSync = async ({
-  params,
-  signer,
-  account,
-  authentication,
-  backendClient,
-  rpcProvider,
-  feeSponsorshipId,
-}: WalletSendCallsParams): Promise<{
+export async function sendCallsSync(input: WalletSendCallsParams): Promise<{
   id: string
   receipt: TransactionReceipt<string, number, 'success' | 'reverted', TransactionType>
-}> => {
+}> {
+  const { params, signer, account, backendClient, rpcProvider, feeSponsorshipId } = input
   const policy = params[0]?.capabilities?.paymasterService?.policy ?? feeSponsorshipId
   let signedAuthorization: string | undefined
 
@@ -192,69 +117,40 @@ export const sendCallsSync = async ({
       signedAuthorization = serializeSignedAuthorization(_signedAuthorization)
     }
   }
-  const openfortTransaction = await buildOpenfortTransactions(
-    params,
-    backendClient,
-    account,
-    authentication,
-    policy,
-    signedAuthorization
-  ).catch((error) => {
-    throw new JsonRpcError(RpcErrorCode.TRANSACTION_REJECTED, error.message)
-  })
-
-  if (openfortTransaction.receipt?.error?.reason) {
-    throw new JsonRpcError(RpcErrorCode.TRANSACTION_REJECTED, openfortTransaction.receipt.error.reason)
+  const calls = interactions(params, 'wallet_sendCalls')
+  const { transactionsApi } = backendClient
+  let transaction = (await backendCall(() =>
+    transactionsApi.createTransactionV2(
+      {
+        createTransactionRequestV2: {
+          accountId: account.id,
+          feeSponsorshipId: policy,
+          authorization: signedAuthorization,
+          chainId: account.chainId!,
+          calls,
+        },
+      },
+      requestOptions(input)
+    )
+  )) as TransactionResponse
+  const { id, nextAction } = transaction
+  if (transaction.receipt?.error?.reason) {
+    throw new JsonRpcError(RpcErrorCode.TRANSACTION_REJECTED, transaction.receipt.error.reason)
   }
-
-  if (openfortTransaction.nextAction?.type === 'sign_hash' && openfortTransaction.nextAction.hash) {
-    let signature: string
-    // EIP-7702 delegated accounts (Calibur, CaliburV9, …) sign the raw v0.8
-    // typed-data hash — no EIP-191 hashMessage prefix.
-    if (account.accountType === AccountTypeEnum.DELEGATED_ACCOUNT) {
-      signature = await signer.sign(openfortTransaction.nextAction.hash, false, false)
-    } else {
-      signature = await signer.sign(openfortTransaction.nextAction.hash)
-    }
-    const response = await withApiError(
-      async () =>
-        await backendClient.transactionsApi.submitTransactionSignatureV2(
-          {
-            id: openfortTransaction.id,
-            submitTransactionSignatureRequestV2: { signature },
-          },
-          { timeout: SIGNATURE_CONFIRMATION_TIMEOUT_MS }
-        ),
-      { context: 'operation' }
-    ).catch((error) => {
-      throw new JsonRpcError(RpcErrorCode.TRANSACTION_REJECTED, error.message)
-    })
-
-    const submitted = response.data as TransactionResponse
-    if (submitted.status === 'reverted' || submitted.status === 'failed') {
-      throw new JsonRpcError(RpcErrorCode.TRANSACTION_REJECTED, submitted.receipt?.error?.reason ?? '')
-    }
-
-    if (!submitted.receipt) {
-      throw new JsonRpcError(RpcErrorCode.TRANSACTION_REJECTED, 'No transaction receipt received')
-    }
-
-    return {
-      id: openfortTransaction.id,
-      receipt: convertToTransactionReceipt(submitted),
-    }
+  if (nextAction?.type === 'sign_hash' && nextAction.hash) {
+    const signature = await signHash(input, nextAction.hash)
+    transaction = (await backendCall(() =>
+      transactionsApi.submitTransactionSignatureV2(
+        { id, submitTransactionSignatureRequestV2: { signature } },
+        { timeout: SIGNATURE_CONFIRMATION_TIMEOUT_MS }
+      )
+    )) as TransactionResponse
   }
-
-  if (openfortTransaction.status === 'reverted' || openfortTransaction.status === 'failed') {
-    throw new JsonRpcError(RpcErrorCode.TRANSACTION_REJECTED, openfortTransaction.receipt?.error?.reason ?? '')
+  if (transaction.status === 'reverted' || transaction.status === 'failed') {
+    throw new JsonRpcError(RpcErrorCode.TRANSACTION_REJECTED, transaction.receipt?.error?.reason ?? '')
   }
-
-  if (!openfortTransaction.receipt) {
+  if (!transaction.receipt) {
     throw new JsonRpcError(RpcErrorCode.TRANSACTION_REJECTED, 'No transaction receipt received')
   }
-
-  return {
-    id: openfortTransaction.id,
-    receipt: convertToTransactionReceipt(openfortTransaction),
-  }
+  return { id, receipt: convertToTransactionReceipt(transaction) }
 }

@@ -1,23 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { SDKConfiguration } from '../core/config/config'
-import { debugLog } from './debug'
+import { debugLog, setDebug } from './debug'
 
 describe('debugLog', () => {
   let logSpy: ReturnType<typeof vi.spyOn>
 
   beforeEach(() => {
     logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
-    vi.spyOn(SDKConfiguration, 'getInstance').mockReturnValue({ debug: true } as never)
+    setDebug(true)
   })
 
   afterEach(() => {
+    setDebug(false)
     vi.restoreAllMocks()
   })
 
   const logged = () => logSpy.mock.calls.map((call: unknown[]) => call.join(' ')).join('\n')
 
   it('does not log at all when debug is disabled', () => {
-    vi.spyOn(SDKConfiguration, 'getInstance').mockReturnValue({ debug: false } as never)
+    setDebug(false)
     debugLog('sending', { privateKey: 'super-secret' })
     expect(logSpy).not.toHaveBeenCalled()
   })

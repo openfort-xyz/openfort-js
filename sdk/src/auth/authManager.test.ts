@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Authentication } from '../core/configuration/authentication'
-import { ConfigurationError, OpenfortError, SessionError } from '../core/errors/openfortError'
+import { OpenfortError, SessionError } from '../core/errors/openfortError'
 import { AuthManager } from './authManager'
 
 const PUBLISHABLE_KEY = 'pk_test_placeholder'
@@ -32,8 +32,11 @@ const createBackendStub = () => ({
 })
 
 const createManager = (backend = createBackendStub()) => {
-  const manager = new AuthManager()
-  manager.setBackendApiClients(backend as never, PUBLISHABLE_KEY)
+  const manager = new AuthManager({
+    initialized: true,
+    clients: backend,
+    configuration: { baseConfiguration: { publishableKey: PUBLISHABLE_KEY } },
+  } as never)
   return { manager, backend }
 }
 
@@ -47,13 +50,6 @@ const headersOf = (fn: ReturnType<typeof vi.fn>) => {
 describe('AuthManager', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-  })
-
-  describe('initialisation', () => {
-    it('throws a ConfigurationError when used before clients are set', async () => {
-      const manager = new AuthManager()
-      await expect(manager.logout(firstPartyAuth)).rejects.toBeInstanceOf(ConfigurationError)
-    })
   })
 
   describe('validateCredentials', () => {

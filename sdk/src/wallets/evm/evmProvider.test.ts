@@ -11,10 +11,11 @@ vi.mock('./personalSign', () => ({
 }))
 
 import { EvmProvider } from './evmProvider'
+import { personalSign } from './personalSign'
 
 // Build an EvmProvider whose signer initialization rejects asynchronously.
 // `eth_signTransaction` awaits `ensureSigner()` right after an (empty) storage
-// read, so the rejection happens INSIDE #performRequest — exercising whether
+// read, so the rejection happens INSIDE the method handler — exercising whether
 // request() awaits and wraps it, or lets the raw error leak.
 const makeProvider = (ensureSigner: () => Promise<unknown>): EvmProvider =>
   new EvmProvider({
@@ -28,11 +29,14 @@ const makeProvider = (ensureSigner: () => Promise<unknown>): EvmProvider =>
   } as unknown as ConstructorParameters<typeof EvmProvider>[0])
 
 describe('EvmProvider.request error handling', () => {
-  it('wraps an async failure as JsonRpcError (regression: request() must await #performRequest)', async () => {
+  it('wraps an async failure as JsonRpcError (regression: request() must await the method handler)', async () => {
     const provider = makeProvider(() => Promise.reject(new Error('boom async failure')))
-    // Without `await this.#performRequest(...)` the rejection escapes the
-    // try/catch and reaches the caller as the raw Error, not a JsonRpcError.
     await expect(provider.request({ method: 'eth_signTransaction', params: [{}] })).rejects.toBeInstanceOf(JsonRpcError)
+  })
+
+  it('rejects Object prototype names like any other unknown RPC method', async () => {
+    const provider = makeProvider(vi.fn())
+    await expect(provider.request({ method: 'constructor' })).rejects.toMatchObject({ code: 4200 })
   })
 
   it('normalizes a known node message on the wrapped error', async () => {
@@ -71,35 +75,29 @@ describe('EvmProvider signer cache vs connection loss', () => {
     return { provider, openfortEventEmitter, ensureSigner }
   }
 
-  it('rebuilds the signer after ON_EMBEDDED_WALLET_CONNECTION_LOST instead of reusing the poisoned one', async () => {
-    // The injected ensureSigner (EmbeddedWalletApi) is what rebuilds a signer
-    // whose manager was poisoned by an RPC/handshake timeout. If the provider
-    // kept serving its cached signer, every provider call after a single
-    // timeout would dead-end in 'Previous connection attempt failed' until
-    // logout.
+  it.each(['logout', 'rpc-timeout'])('uses the wallet’s replacement signer after %s', async (reason) => {
     const { provider, openfortEventEmitter, ensureSigner } = makeCachedSignerProvider()
-
-    await provider.request({ method: 'personal_sign', params: ['0xmsg', '0xabc'] })
-    await provider.request({ method: 'personal_sign', params: ['0xmsg', '0xabc'] })
-
-    // Healthy connection: the signer is cached across requests.
-    expect(ensureSigner).toHaveBeenCalledTimes(1)
-
-    openfortEventEmitter.emit(OpenfortEvents.ON_EMBEDDED_WALLET_CONNECTION_LOST, { reason: 'rpc-timeout' })
-
-    await provider.request({ method: 'personal_sign', params: ['0xmsg', '0xabc'] })
-
-    expect(ensureSigner).toHaveBeenCalledTimes(2)
+    const oldSigner = { sign: vi.fn() }
+    const replacement = { sign: vi.fn() }
+    ensureSigner.mockResolvedValue(oldSigner)
+    const request = { method: 'personal_sign', params: ['0xmsg', '0xabc'] }
+    await provider.request(request)
+    expect(personalSign).toHaveBeenLastCalledWith(expect.objectContaining({ signer: oldSigner }))
+    if (reason === 'logout') openfortEventEmitter.emit(OpenfortEvents.ON_LOGOUT)
+    else openfortEventEmitter.emit(OpenfortEvents.ON_EMBEDDED_WALLET_CONNECTION_LOST, { reason })
+    ensureSigner.mockResolvedValue(replacement)
+    await provider.request(request)
+    expect(personalSign).toHaveBeenLastCalledWith(expect.objectContaining({ signer: replacement }))
   })
 
-  it('clears the cached signer on logout', async () => {
-    const { provider, openfortEventEmitter, ensureSigner } = makeCachedSignerProvider()
-
-    await provider.request({ method: 'personal_sign', params: ['0xmsg', '0xabc'] })
-    openfortEventEmitter.emit(OpenfortEvents.ON_LOGOUT)
-    await provider.request({ method: 'personal_sign', params: ['0xmsg', '0xabc'] })
-
-    expect(ensureSigner).toHaveBeenCalledTimes(2)
+  it('picks up a replacement even if the signer failed without a connection-lost event', async () => {
+    const { provider, ensureSigner } = makeCachedSignerProvider()
+    const request = { method: 'personal_sign', params: ['0xmsg', '0xabc'] }
+    await provider.request(request)
+    const replacement = { sign: vi.fn() }
+    ensureSigner.mockResolvedValue(replacement)
+    await provider.request(request)
+    expect(personalSign).toHaveBeenLastCalledWith(expect.objectContaining({ signer: replacement }))
   })
 
   it('drops the cached RPC provider on logout (its chainId is derived from the logged-in account)', async () => {
@@ -149,5 +147,114 @@ describe('EvmProvider RPC endpoint resolution', () => {
     const provider = makeProviderOnChain(1234567)
 
     await expect(provider.getRpcProvider()).rejects.toThrow(/No RPC URL configured for chain 1234567/)
+  })
+})
+
+describe('wallet method prerequisites', () => {
+  function setup() {
+    const storage = makeStorage()
+    const { get } = storage
+    vi.mocked(get).mockImplementation(async (key) =>
+      key === 'openfort.account'
+        ? JSON.stringify({ id: 'acc', chainId: 1, address: '0xabc', accountType: 'Externally Owned Account' })
+        : null
+    )
+    const ensureSigner = vi.fn(async () => ({}) as any)
+    const validateAndRefreshSession = vi.fn()
+    const provider = new EvmProvider({
+      storage,
+      backendApiClients: {} as any,
+      openfortEventEmitter: new TypedEventEmitter<any>(),
+      ensureSigner,
+      validateAndRefreshSession,
+    })
+    return { provider, storage, ensureSigner, validateAndRefreshSession }
+  }
+
+  it.each([
+    'wallet_getCallsStatus',
+    'wallet_getCapabilities',
+    'wallet_grantPermissions',
+    'wallet_sendCalls',
+  ])('rejects %s on EOA before missing auth', async (method) => {
+    const { provider, validateAndRefreshSession } = setup()
+    await expect(provider.request({ method })).rejects.toMatchObject({ code: 4200 })
+    expect(validateAndRefreshSession).not.toHaveBeenCalled()
+  })
+
+  it('checks auth before rejecting an unsupported raw sync transaction', async () => {
+    const { provider } = setup()
+    await expect(provider.request({ method: 'eth_sendRawTransactionSync' })).rejects.toMatchObject({ code: 4100 })
+  })
+
+  it.each([
+    'eth_estimateGas',
+    'wallet_getAssets',
+  ])('rejects unauthenticated %s without loading a signer', async (method) => {
+    const { provider, ensureSigner } = setup()
+    await expect(provider.request({ method })).rejects.toMatchObject({ code: 4100 })
+    expect(ensureSigner).not.toHaveBeenCalled()
+  })
+
+  it('adds an existing chain without changing networks', async () => {
+    const { provider, ensureSigner } = setup()
+    vi.spyOn(provider, 'getRpcProvider').mockResolvedValue({ detectNetwork: async () => ({ chainId: 1 }) } as any)
+    await expect(
+      provider.request({
+        method: 'wallet_addEthereumChain',
+        params: [
+          {
+            chainId: '0x1',
+            chainName: 'Ethereum',
+            nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+          },
+        ],
+      })
+    ).resolves.toBe(false)
+    expect(ensureSigner).not.toHaveBeenCalled()
+  })
+
+  it('reports malformed gas estimation calls as transaction rejections', async () => {
+    const { provider, storage } = setup()
+    vi.mocked(storage.get).mockResolvedValue(JSON.stringify({ type: 'session', userId: 'player', id: 'acc' }))
+    await expect(provider.request({ method: 'eth_estimateGas', params: [null] })).rejects.toMatchObject({
+      code: -32003,
+    })
+  })
+
+  it('sends an EOA transaction through the current RPC after signing the digest', async () => {
+    const { provider, storage, ensureSigner, validateAndRefreshSession } = setup()
+    vi.mocked(storage.get).mockResolvedValue(
+      JSON.stringify({
+        type: 'session',
+        userId: 'player',
+        id: 'acc',
+        chainId: 1,
+        address: '0xabc',
+        accountType: 'Externally Owned Account',
+      })
+    )
+    const sign = vi.fn().mockResolvedValue(`0x${'11'.repeat(32)}${'22'.repeat(32)}1b`)
+    ensureSigner.mockResolvedValue({ sign })
+    const send = vi.fn().mockResolvedValue('0xreceipt')
+    vi.spyOn(provider, 'getRpcProvider').mockResolvedValue({ detectNetwork: async () => ({ chainId: 1 }), send } as any)
+    await expect(
+      provider.request({
+        method: 'eth_sendTransaction',
+        params: [
+          {
+            type: '0x2',
+            nonce: '0x1',
+            gas: '0x5208',
+            maxFeePerGas: '0x10',
+            maxPriorityFeePerGas: '0x2',
+            to: `0x${'11'.repeat(20)}`,
+          },
+        ],
+      })
+    ).resolves.toBe('0xreceipt')
+    expect(send).toHaveBeenCalledWith('eth_sendRawTransaction', [expect.stringMatching(/^0x02/)])
+    expect(sign).toHaveBeenCalledWith(expect.stringMatching(/^0x[0-9a-f]{64}$/), false, false)
+    expect(validateAndRefreshSession).toHaveBeenCalledOnce()
   })
 })

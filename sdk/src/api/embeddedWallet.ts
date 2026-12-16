@@ -1,7 +1,7 @@
-import { BackendApiClients } from '@openfort/openapi-clients'
-import { SDKConfiguration } from '../core/config/config'
-import { Account } from '../core/configuration/account'
-import { Authentication } from '../core/configuration/authentication'
+import type { SDKConfiguration } from '../core/config/config'
+import { SDKContext } from '../core/config/context'
+import { Account, embeddedAccount } from '../core/configuration/account'
+import { Authentication, authHeaders } from '../core/configuration/authentication'
 import { OPENFORT_AUTH_ERROR_CODES } from '../core/errors/authErrorCodes'
 import { AuthenticationError, ConfigurationError, SessionError, SignerError } from '../core/errors/openfortError'
 import { withApiError } from '../core/errors/withApiError'
@@ -27,7 +27,6 @@ import {
   type RecoveryParams,
 } from '../types/types'
 import { debugLog } from '../utils/debug'
-import { observe } from '../utils/observe'
 import type TypedEventEmitter from '../utils/typedEventEmitter'
 import { EmbeddedSigner } from '../wallets/embedded'
 import { EvmProvider, type Provider } from '../wallets/evm'
@@ -39,16 +38,40 @@ import { ReactNativeMessenger } from '../wallets/messaging'
 import { WindowMessenger } from '../wallets/messaging/browserMessenger'
 import type { MessagePoster } from '../wallets/types'
 
-/**
- * Deadline for the best-effort handshake during a logout that has no live
- * connection (see flushIframeStateOnLogout). Deliberately shorter than the
- * regular 10s handshake window: an unreachable embed must not hold the logout
- * flow hostage, and the flush is opportunistic — local logout proceeds either
- * way.
- */
 const LOGOUT_FLUSH_HANDSHAKE_DEADLINE_MS = 5_000
 
+type StateWatcher = {
+  onChange: (state: EmbeddedState, prevState?: EmbeddedState) => void
+  onError?: (error: Error) => void
+  pollingInterval?: number
+}
+
+// The original five-argument constructor has no configuration argument.
+// Instances created by Openfort always receive their own context.
+let standaloneConfiguration: SDKConfiguration | undefined
+
+function accountDetails(account: Account): EmbeddedAccount {
+  return {
+    id: account.id,
+    chainId: account.chainId,
+    address: account.address,
+    ownerAddress: account.ownerAddress,
+    chainType: account.chainType,
+    accountType: account.accountType,
+    implementationType: account.implementationType,
+    factoryAddress: account.factoryAddress,
+    salt: account.salt,
+    createdAt: account.createdAt,
+    implementationAddress: account.implementationAddress,
+    recoveryMethod: Account.parseRecoveryMethod(account.recoveryMethod),
+    recoveryMethodDetails: account.recoveryMethodDetails,
+  }
+}
+
 export class EmbeddedWalletApi {
+  private watchers = new Set<StateWatcher>()
+  private stopWatching?: () => void
+
   private iframeManager: IframeManager | null = null
 
   private iframeManagerPromise: Promise<IframeManager> | null = null
@@ -68,224 +91,92 @@ export class EmbeddedWalletApi {
     private readonly validateAndRefreshToken: () => Promise<void>,
     private readonly ensureInitialized: () => Promise<void>,
     private readonly eventEmitter: TypedEventEmitter<OpenfortEventMap>,
-    private readonly passkeyHandler: IPasskeyHandler
+    private readonly passkeyHandler: IPasskeyHandler,
+    private context?: SDKContext
   ) {
+    if (context) standaloneConfiguration = context.configuration
     this.eventEmitter.on(OpenfortEvents.ON_LOGOUT, () => {
-      debugLog('Handling logout event in EmbeddedWalletApi')
       this.handleLogout()
     })
   }
 
-  private cachedBackendApiClients: BackendApiClients | null = null
-
-  /**
-   * Memoized so every request reuses one axios instance. `storage` and
-   * `onLogout` let the 401 interceptor clear session state and notify the
-   * application.
-   */
-  private get backendApiClients(): BackendApiClients {
-    if (this.cachedBackendApiClients) return this.cachedBackendApiClients
-
-    const configuration = SDKConfiguration.getInstance()
-    if (!configuration) {
-      throw new ConfigurationError('Configuration not found')
-    }
-    this.cachedBackendApiClients = new BackendApiClients({
-      basePath: configuration.backendUrl,
-      accessToken: configuration.baseConfiguration.publishableKey,
-      nativeAppIdentifier: configuration.nativeAppIdentifier,
-      onRequest: configuration.onRequest,
-      withCredentials: configuration.cookieSession,
-      storage: this.storage,
-      onLogout: () => {
-        this.eventEmitter.emit('onLogout')
-      },
-    })
-    return this.cachedBackendApiClients
+  private get sdk(): SDKContext {
+    if (this.context) return this.context
+    if (!standaloneConfiguration) throw new ConfigurationError('Configuration not found')
+    this.context = new SDKContext(standaloneConfiguration, this.storage, this.eventEmitter)
+    return this.context
   }
 
   private async getIframeManager(): Promise<IframeManager> {
-    debugLog('[HANDSHAKE DEBUG] getIframeManager called')
-
-    // Check if existing instance has failed - if so, clear it for recreation
     if (this.iframeManager?.hasFailed) {
-      debugLog('[HANDSHAKE DEBUG] Existing iframeManager has failed, clearing for recreation')
-      // Tear the failed manager down before discarding it. In browser mode
-      // the WindowMessenger is owned by the manager's connection — without
-      // this, its window 'message' listener and MessagePort leak on every
-      // failure cycle and any in-flight RPCs on the old connection hang
-      // forever instead of rejecting.
-      // Never notify the remote from this internal rebuild path: in React
-      // Native a penpal DESTROY permanently deafens the WebView child (it
-      // cannot be reloaded from here), dead-ending every later handshake.
+      // Drop the stale signer too. An RN WebView cannot reconnect after DESTROY.
       this.iframeManager.destroy({ notifyRemote: false })
-      if (this.messenger) {
-        this.messenger.destroy()
-        this.messenger = null
-      }
+      this.messenger?.destroy()
+      this.messenger = null
       this.iframeManager = null
-      // The cached signer wraps the manager just destroyed. Recreation can be
-      // triggered outside ensureSigner (e.g. the React Native onMessage
-      // path), and ensureSigner's refresh check only inspects the CURRENT
-      // manager — the fresh, healthy replacement — so a stale signer kept
-      // here would dead-end every operation in SessionEndedBeforeSetupError.
       this.signer = null
     }
-
-    // Return existing instance if available and not failed
-    if (this.iframeManager) {
-      debugLog('[HANDSHAKE DEBUG] Returning existing iframeManager instance')
-      return this.iframeManager
-    }
-
-    // If already initializing, return the existing promise
-    if (this.iframeManagerPromise) {
-      debugLog('[HANDSHAKE DEBUG] Returning existing iframeManagerPromise')
-      return this.iframeManagerPromise
-    }
-
-    // Create initialization promise
-    debugLog('[HANDSHAKE DEBUG] Creating new iframeManager')
+    if (this.iframeManager) return this.iframeManager
+    if (this.iframeManagerPromise) return this.iframeManagerPromise
     this.iframeManagerPromise = this.createIframeManager()
-
     try {
-      debugLog('[HANDSHAKE DEBUG] Awaiting iframeManager creation')
       this.iframeManager = await this.iframeManagerPromise
-      debugLog('[HANDSHAKE DEBUG] IframeManager created successfully')
-      // Clear promise only after successful completion
-      this.iframeManagerPromise = null
       return this.iframeManager
     } catch (error) {
-      debugLog('[HANDSHAKE DEBUG] Error creating iframeManager:', error)
-      // Clear the promise and cleanup on failure to allow fresh retry
-      this.iframeManagerPromise = null
-      // Destroy and clear the messenger so a new one is created on retry
-      if (this.messenger) {
-        this.messenger.destroy()
-        this.messenger = null
-      }
-      // Clear the iframeManager reference
-      this.iframeManager = null
+      this.messenger?.destroy()
+      this.messenger = null
       throw error
+    } finally {
+      this.iframeManagerPromise = null
     }
   }
 
   private async createIframeManager(): Promise<IframeManager> {
-    debugLog('[HANDSHAKE DEBUG] createIframeManager starting')
-
-    const configuration = SDKConfiguration.getInstance()
-    if (!configuration) {
-      debugLog('[HANDSHAKE DEBUG] Configuration not found')
-      throw new ConfigurationError('Configuration not found')
-    }
-    debugLog('[HANDSHAKE DEBUG] Configuration found')
-
+    const { configuration } = this.sdk
     let messenger: ReactNativeMessenger | WindowMessenger
     if (this.messagePoster) {
-      debugLog('[HANDSHAKE DEBUG] Creating ReactNativeMessenger with messagePoster')
-      // Destroy old messenger if it exists before creating new one
-      if (this.messenger) {
-        debugLog('[HANDSHAKE DEBUG] Destroying old messenger before creating new one')
-        this.messenger.destroy()
-      }
+      this.messenger?.destroy()
       this.messenger = new ReactNativeMessenger(this.messagePoster)
-      debugLog('[HANDSHAKE DEBUG] Created new ReactNativeMessenger instance')
       messenger = this.messenger
     } else {
-      debugLog('[HANDSHAKE DEBUG] Creating WindowMessenger for browser mode')
-      // Browser mode - create iframe and WindowMessenger
       const iframe = this.createIframe(configuration.iframeUrl)
-      const iframeOrigin = new URL(configuration.iframeUrl).origin
       messenger = new WindowMessenger({
         remoteWindow: iframe.contentWindow!,
-        allowedOrigins: [iframeOrigin],
+        allowedOrigins: [new URL(configuration.iframeUrl).origin],
       })
-      debugLog('[HANDSHAKE DEBUG] Created WindowMessenger')
     }
 
-    debugLog('[HANDSHAKE DEBUG] Creating IframeManager instance')
     return new IframeManager(configuration, this.storage, messenger, {
       onConnectionLost: (reason) => {
-        // Surface connection-health transitions to consumers — see the
-        // event's JSDoc for the per-reason semantics hosts must follow.
         this.eventEmitter.emit(OpenfortEvents.ON_EMBEDDED_WALLET_CONNECTION_LOST, { reason })
       },
     })
   }
 
-  /**
-   * Ensure signer is available, creating it from storage if needed
-   */
   private async ensureSigner(): Promise<EmbeddedSigner> {
-    // Check if the IframeManager has failed - if so, clear the signer for recreation
-    if (this.iframeManager?.hasFailed) {
-      debugLog('IframeManager has failed, clearing signer for recreation')
-      this.signer = null
-    }
-
-    // Return existing instance if available
-    if (this.signer) {
-      return this.signer
-    }
-
-    // If already creating signer, return the existing promise
-    if (this.signerPromise) {
-      return this.signerPromise
-    }
-
-    // Create signer initialization promise
+    if (this.iframeManager?.hasFailed) this.signer = null
+    if (this.signer) return this.signer
+    if (this.signerPromise) return this.signerPromise
     this.signerPromise = this.createSigner()
-
     try {
       this.signer = await this.signerPromise
       return this.signer
-    } catch (error) {
-      // Clear the promise on failure so we can retry
-      this.signerPromise = null
-      throw error
     } finally {
-      // Clear the promise once complete
       this.signerPromise = null
     }
   }
 
   private async createSigner(): Promise<EmbeddedSigner> {
-    let iframeManager = await this.getIframeManager()
-    // Eagerly initialize the iframe connection so the penpal handshake completes
-    // before any WebAuthn dialogs can block the event loop.
+    let manager = await this.getIframeManager()
     try {
-      // Suppress the connection-lost notification for this first attempt: a
-      // timeout here is retried transparently below, and hosts must not react
-      // (e.g. reload a WebView) to a loss the SDK is about to recover from.
-      // The retry initializes unsuppressed, so a final failure still emits
-      // exactly one event.
-      await iframeManager.initialize({ suppressConnectionLostNotify: true })
+      // Only a failed retry should notify the host that the connection was lost.
+      await manager.initialize({ suppressConnectionLostNotify: true })
     } catch (error) {
-      if (!(error instanceof IframeHandshakeTimeoutError)) {
-        throw error
-      }
-      // One automatic retry with a fresh manager before surfacing the timeout.
-      // A handshake timeout usually means the embed page loaded too slowly for
-      // the window, or the child's own connection attempt had already expired.
-      // The failed manager is marked hasFailed, so getIframeManager() tears it
-      // down and recreates it. In browser mode that recreates the iframe
-      // element, reloading the child page for a fresh handshake window. In
-      // React Native mode only the messenger is recreated (the WebView cannot
-      // be reloaded from here) — the retry still helps because the child
-      // retries its own handshake every ~10.5s, so the second window can
-      // catch its next attempt.
-      debugLog('[HANDSHAKE DEBUG] Handshake timed out, retrying once with a fresh iframe')
-      iframeManager = await this.getIframeManager()
-      await iframeManager.initialize()
+      if (!(error instanceof IframeHandshakeTimeoutError)) throw error
+      manager = await this.getIframeManager()
+      await manager.initialize()
     }
-    const signer = new EmbeddedSigner(
-      iframeManager,
-      this.storage,
-      this.backendApiClients,
-      this.passkeyHandler,
-      this.eventEmitter
-    )
-    return signer
+    return new EmbeddedSigner(manager, this.storage, this.sdk.clients, this.passkeyHandler, this.eventEmitter)
   }
 
   private createIframe(url: string): HTMLIFrameElement {
@@ -333,6 +224,16 @@ export class EmbeddedWalletApi {
     document.body.appendChild(iframe)
 
     return iframe
+  }
+
+  private async createPasskey(userId: string): Promise<PasskeyInfo> {
+    if (!userId) throw new ConfigurationError('User ID is required for passkey creation')
+    const { id, key } = await this.passkeyHandler.createPasskey({
+      id: PasskeyHandler.randomPasskeyName(),
+      seed: userId,
+    })
+    if (!key) throw new ConfigurationError('Passkey creation failed: no key material returned')
+    return { passkeyId: id, passkeyKey: key }
   }
 
   private async getPasskeyKey(id: string): Promise<string> {
@@ -389,132 +290,37 @@ export class EmbeddedWalletApi {
 
     const account = await signer.configure(configureParams)
 
-    return {
-      id: account.id,
-      chainId: account.chainId,
-      address: account.address,
-      ownerAddress: account.ownerAddress,
-      chainType: account.chainType,
-      accountType: account.accountType,
-      implementationType: account.implementationType,
-      factoryAddress: account.factoryAddress,
-      salt: account.salt,
-      createdAt: account.createdAt,
-      implementationAddress: account.implementationAddress,
-      recoveryMethod: Account.parseRecoveryMethod(account.recoveryMethod),
-      recoveryMethodDetails: account.recoveryMethodDetails,
-    }
+    return accountDetails(account)
   }
 
   async create(params: EmbeddedAccountCreateParams): Promise<EmbeddedAccount> {
-    await this.validateAndRefreshToken()
-    const recoveryParams = params.recoveryParams ?? {
-      recoveryMethod: RecoveryMethod.AUTOMATIC,
-    }
-    const auth = await Authentication.fromStorage(this.storage)
-    if (!auth) {
-      throw new SessionError(OPENFORT_AUTH_ERROR_CODES.NOT_LOGGED_IN, 'missing authentication')
-    }
-    // If we're here it's guaranteed we need to create a passkey for this particular user
-    if (recoveryParams.recoveryMethod === RecoveryMethod.PASSKEY) {
-      if (!auth.userId) {
-        throw new ConfigurationError('User ID is required for passkey creation')
-      }
-      const passkeyDetails = await this.passkeyHandler.createPasskey({
-        id: PasskeyHandler.randomPasskeyName(),
-        seed: auth.userId,
-      })
-      if (!passkeyDetails.key) {
-        throw new ConfigurationError('Passkey creation failed: no key material returned')
-      }
-      recoveryParams.passkeyInfo = {
-        passkeyId: passkeyDetails.id,
-        passkeyKey: passkeyDetails.key,
-      }
-    }
-
-    const [signer, entropy] = await Promise.all([this.ensureSigner(), this.getEntropy(recoveryParams)])
-    const account = await signer.create({
-      accountType: params.accountType,
-      chainType: params.chainType,
-      chainId: params.chainId,
-      entropy,
-    })
-    const embeddedAccount: EmbeddedAccount = {
-      id: account.id,
-      chainId: account.chainId,
-      address: account.address,
-      ownerAddress: account.ownerAddress,
-      chainType: account.chainType,
-      accountType: account.accountType,
-      implementationType: account.implementationType,
-      factoryAddress: account.factoryAddress,
-      salt: account.salt,
-      createdAt: account.createdAt,
-      implementationAddress: account.implementationAddress,
-      recoveryMethod: Account.parseRecoveryMethod(account.recoveryMethod),
-      recoveryMethodDetails: account.recoveryMethodDetails,
-    }
-
-    this.eventEmitter.emit(OpenfortEvents.ON_EMBEDDED_WALLET_CREATED, embeddedAccount)
-
-    return embeddedAccount
+    return this.createAccount(params)
   }
 
   async import(params: EmbeddedAccountImportParams): Promise<EmbeddedAccount> {
+    return this.createAccount(params, { privateKey: params.privateKey })
+  }
+
+  private async createAccount(
+    params: EmbeddedAccountCreateParams,
+    imported?: { privateKey: string }
+  ): Promise<EmbeddedAccount> {
     await this.validateAndRefreshToken()
-    const recoveryParams = params.recoveryParams ?? {
-      recoveryMethod: RecoveryMethod.AUTOMATIC,
-    }
+    const recoveryParams = params.recoveryParams ?? { recoveryMethod: RecoveryMethod.AUTOMATIC }
     const auth = await Authentication.fromStorage(this.storage)
     if (!auth) {
       throw new SessionError(OPENFORT_AUTH_ERROR_CODES.NOT_LOGGED_IN, 'missing authentication')
     }
-    // If we're here it's guaranteed we need to create a passkey for this particular user
     if (recoveryParams.recoveryMethod === RecoveryMethod.PASSKEY) {
-      if (!auth.userId) {
-        throw new ConfigurationError('User ID is required for passkey creation')
-      }
-      const passkeyDetails = await this.passkeyHandler.createPasskey({
-        id: PasskeyHandler.randomPasskeyName(),
-        seed: auth.userId,
-      })
-      if (!passkeyDetails.key) {
-        throw new ConfigurationError('Passkey creation failed: no key material returned')
-      }
-      recoveryParams.passkeyInfo = {
-        passkeyId: passkeyDetails.id,
-        passkeyKey: passkeyDetails.key,
-      }
+      recoveryParams.passkeyInfo = await this.createPasskey(auth.userId)
     }
 
     const [signer, entropy] = await Promise.all([this.ensureSigner(), this.getEntropy(recoveryParams)])
-    const account = await signer.import({
-      privateKey: params.privateKey,
-      accountType: params.accountType,
-      chainType: params.chainType,
-      chainId: params.chainId,
-      entropy,
-    })
-    const embeddedAccount: EmbeddedAccount = {
-      id: account.id,
-      chainId: account.chainId,
-      address: account.address,
-      ownerAddress: account.ownerAddress,
-      chainType: account.chainType,
-      accountType: account.accountType,
-      implementationType: account.implementationType,
-      factoryAddress: account.factoryAddress,
-      salt: account.salt,
-      createdAt: account.createdAt,
-      implementationAddress: account.implementationAddress,
-      recoveryMethod: Account.parseRecoveryMethod(account.recoveryMethod),
-      recoveryMethodDetails: account.recoveryMethodDetails,
-    }
-
-    this.eventEmitter.emit(OpenfortEvents.ON_EMBEDDED_WALLET_CREATED, embeddedAccount)
-
-    return embeddedAccount
+    const request = { accountType: params.accountType, chainType: params.chainType, chainId: params.chainId, entropy }
+    const account = imported ? await signer.import({ ...imported, ...request }) : await signer.create(request)
+    const result = accountDetails(account)
+    this.eventEmitter.emit(OpenfortEvents.ON_EMBEDDED_WALLET_CREATED, result)
+    return result
   }
 
   async recover(params: EmbeddedAccountRecoverParams): Promise<EmbeddedAccount> {
@@ -538,25 +344,9 @@ export class EmbeddedWalletApi {
       account: params.account,
       entropy,
     })
-    const embeddedAccount: EmbeddedAccount = {
-      id: account.id,
-      chainId: account.chainId,
-      implementationAddress: account.implementationAddress,
-      factoryAddress: account.factoryAddress,
-      salt: account.salt,
-      address: account.address,
-      ownerAddress: account.ownerAddress,
-      chainType: account.chainType,
-      accountType: account.accountType,
-      implementationType: account.implementationType,
-      createdAt: account.createdAt,
-      recoveryMethod: Account.parseRecoveryMethod(account.recoveryMethod),
-      recoveryMethodDetails: account.recoveryMethodDetails,
-    }
-
-    this.eventEmitter.emit(OpenfortEvents.ON_EMBEDDED_WALLET_RECOVERED, embeddedAccount)
-
-    return embeddedAccount
+    const result = accountDetails(account)
+    this.eventEmitter.emit(OpenfortEvents.ON_EMBEDDED_WALLET_RECOVERED, result)
+    return result
   }
 
   /**
@@ -620,11 +410,8 @@ export class EmbeddedWalletApi {
     if (!account) {
       throw new SignerError(OPENFORT_AUTH_ERROR_CODES.MISSING_SIGNER, 'No account found')
     }
-    // Hash the EIP712 payload and generate the complete payload
     const typesWithoutDomain = { ...types }
     delete typesWithoutDomain.EIP712Domain
-    // Hash the EIP712 payload and generate the complete payload
-    // eslint-disable-next-line @typescript-eslint/naming-convention
     const { _TypedDataEncoder } = await import('@ethersproject/hash')
     const typedDataHash = _TypedDataEncoder.hash(domain, typesWithoutDomain, message)
     // signMessage emits ON_SIGNED_MESSAGE itself — do not emit here too.
@@ -660,8 +447,6 @@ export class EmbeddedWalletApi {
       throw new SessionError(OPENFORT_AUTH_ERROR_CODES.NOT_LOGGED_IN, 'missing authentication')
     }
 
-    let recoveryPassword: string | undefined
-    let encryptionSession: string | undefined
     let passkeyInfo: PasskeyInfo | undefined
     let recoveryMethodDetails: RecoveryMethodDetails | undefined
 
@@ -686,36 +471,14 @@ export class EmbeddedWalletApi {
         passkeyKey,
       }
     } else if (newRecovery.recoveryMethod === RecoveryMethod.PASSKEY) {
-      if (!auth.userId) {
-        throw new ConfigurationError('User ID is required for passkey creation')
-      }
-      const newPasskeyDetails = await this.passkeyHandler.createPasskey({
-        id: PasskeyHandler.randomPasskeyName(),
-        seed: auth.userId,
-      })
-      if (!newPasskeyDetails.key) {
-        throw new ConfigurationError('Passkey creation failed: no key material returned')
-      }
-      passkeyInfo = {
-        passkeyId: newPasskeyDetails.id,
-        passkeyKey: newPasskeyDetails.key,
-      }
-      recoveryMethodDetails = {
-        passkeyId: newPasskeyDetails.id,
-      }
+      passkeyInfo = await this.createPasskey(auth.userId)
+      recoveryMethodDetails = { passkeyId: passkeyInfo.passkeyId }
     }
-
-    if (previousRecovery.recoveryMethod === RecoveryMethod.PASSWORD) {
-      recoveryPassword = previousRecovery.password
-    } else if (newRecovery.recoveryMethod === RecoveryMethod.PASSWORD) {
-      recoveryPassword = newRecovery.password
-    }
-
-    if (previousRecovery.recoveryMethod === RecoveryMethod.AUTOMATIC) {
-      encryptionSession = previousRecovery.encryptionSession
-    } else if (newRecovery.recoveryMethod === RecoveryMethod.AUTOMATIC) {
-      encryptionSession = newRecovery.encryptionSession
-    }
+    const methods = [previousRecovery, newRecovery]
+    const recoveryPassword = methods.find((method) => method.recoveryMethod === RecoveryMethod.PASSWORD)?.password
+    const encryptionSession = methods.find(
+      (method) => method.recoveryMethod === RecoveryMethod.AUTOMATIC
+    )?.encryptionSession
 
     if (!recoveryPassword && !encryptionSession) {
       throw new ConfigurationError('Password or encryption session is not provided')
@@ -750,73 +513,25 @@ export class EmbeddedWalletApi {
       throw new SessionError(OPENFORT_AUTH_ERROR_CODES.NOT_LOGGED_IN, 'No access token found')
     }
 
-    return {
-      id: account.id,
-      chainId: account.chainId,
-      address: account.address,
-      ownerAddress: account.ownerAddress,
-      factoryAddress: account.factoryAddress,
-      salt: account.salt,
-      chainType: account.chainType,
-      accountType: account.accountType,
-      implementationAddress: account.implementationAddress,
-      implementationType: account.implementationType,
-      createdAt: account.createdAt,
-      recoveryMethod: Account.parseRecoveryMethod(account.recoveryMethod),
-      recoveryMethodDetails: account.recoveryMethodDetails,
-    }
+    return accountDetails(account)
   }
 
   async list(requestParams?: ListAccountsParams): Promise<EmbeddedAccount[]> {
     await this.validateAndRefreshToken()
-    const params = {
-      ...requestParams,
-    }
-    const configuration = SDKConfiguration.getInstance()
-    if (!configuration) {
-      throw new ConfigurationError('Configuration not found')
-    }
+    const { clients, configuration } = this.sdk
     const auth = await Authentication.fromStorage(this.storage)
     if (!auth) {
       throw new SessionError(OPENFORT_AUTH_ERROR_CODES.NOT_LOGGED_IN, 'No access token found')
     }
-    await this.validateAndRefreshToken()
-    return withApiError<EmbeddedAccount[]>(
+    return withApiError(
       async () => {
-        const response = await this.backendApiClients.accountsV2Api.getAccountsV2(params, {
-          headers: auth.thirdPartyProvider
-            ? {
-                authorization: `Bearer ${configuration.baseConfiguration.publishableKey}`,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-player-token': auth.token,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-auth-provider': auth.thirdPartyProvider,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-token-type': auth.thirdPartyTokenType,
-              }
-            : {
-                authorization: `Bearer ${auth.token}`,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-project-key': configuration.baseConfiguration.publishableKey,
-              },
-        })
-
-        return response.data.data.map((account) => ({
-          chainType: account.chainType as ChainTypeEnum,
-          id: account.id,
-          address: account.address,
-          active: account.smartAccount?.active,
-          ownerAddress: account.ownerAddress,
-          factoryAddress: account.smartAccount?.factoryAddress,
-          salt: account.smartAccount?.salt,
-          accountType: account.accountType as AccountTypeEnum,
-          implementationAddress: account.smartAccount?.implementationAddress,
-          createdAt: account.createdAt,
-          implementationType: account.smartAccount?.implementationType,
-          chainId: account.chainId,
-          recoveryMethod: Account.parseRecoveryMethod(account.recoveryMethod),
-          recoveryMethodDetails: account.recoveryMethodDetails,
-        }))
+        const response = await clients.accountsV2Api.getAccountsV2(
+          { ...requestParams },
+          {
+            headers: authHeaders(auth, configuration.baseConfiguration.publishableKey),
+          }
+        )
+        return response.data.data.map(embeddedAccount)
       },
       { context: 'list' }
     )
@@ -841,53 +556,43 @@ export class EmbeddedWalletApi {
     }
   }
 
-  watchEmbeddedState(params: {
-    onChange: (state: EmbeddedState, prevState?: EmbeddedState) => void
-    onError?: (error: Error) => void
-    pollingInterval?: number
-  }): () => void {
-    const unwatch = observe('watchEmbeddedState', { onChange: params.onChange, onError: params.onError }, (emit) => {
+  watchEmbeddedState(params: StateWatcher): () => void {
+    const listener = { onChange: params.onChange, onError: params.onError }
+    this.watchers.add(listener)
+    if (this.watchers.size === 1) {
       let prevState: EmbeddedState | undefined
-
       const emitState = async () => {
         try {
           const state = await this.getEmbeddedState()
-          if (prevState !== state) {
-            emit.onChange?.(state, prevState)
-            prevState = state
-          }
+          if (prevState === state) return
+          for (const watcher of [...this.watchers]) watcher.onChange(state, prevState)
+          prevState = state
         } catch (error) {
-          emit.onError?.(error instanceof Error ? error : new Error(String(error)))
+          const cause = error instanceof Error ? error : new Error(String(error))
+          for (const watcher of [...this.watchers]) watcher.onError?.(cause)
         }
       }
-
-      // Emit current state immediately
       emitState()
-
-      // Event-driven: react instantly to SDK state transitions
-      const onAuthSuccess = () => emitState()
-      const onLogout = () => emitState()
-      const onWalletCreated = () => emitState()
-      const onWalletRecovered = () => emitState()
-
-      this.eventEmitter.on(OpenfortEvents.ON_AUTH_SUCCESS, onAuthSuccess)
-      this.eventEmitter.on(OpenfortEvents.ON_LOGOUT, onLogout)
-      this.eventEmitter.on(OpenfortEvents.ON_EMBEDDED_WALLET_CREATED, onWalletCreated)
-      this.eventEmitter.on(OpenfortEvents.ON_EMBEDDED_WALLET_RECOVERED, onWalletRecovered)
-
-      // Background poll: catch out-of-band storage changes (e.g. manual localStorage edits)
+      const events = [
+        OpenfortEvents.ON_AUTH_SUCCESS,
+        OpenfortEvents.ON_LOGOUT,
+        OpenfortEvents.ON_EMBEDDED_WALLET_CREATED,
+        OpenfortEvents.ON_EMBEDDED_WALLET_RECOVERED,
+      ] as const
+      for (const event of events) this.eventEmitter.on(event, emitState)
       const interval = setInterval(emitState, params.pollingInterval ?? 2000)
-
-      return () => {
+      this.stopWatching = () => {
         clearInterval(interval)
-        this.eventEmitter.off(OpenfortEvents.ON_AUTH_SUCCESS, onAuthSuccess)
-        this.eventEmitter.off(OpenfortEvents.ON_LOGOUT, onLogout)
-        this.eventEmitter.off(OpenfortEvents.ON_EMBEDDED_WALLET_CREATED, onWalletCreated)
-        this.eventEmitter.off(OpenfortEvents.ON_EMBEDDED_WALLET_RECOVERED, onWalletRecovered)
+        for (const event of events) this.eventEmitter.off(event, emitState)
       }
-    })
+    }
 
-    return unwatch!
+    return () => {
+      if (this.watchers.delete(listener) && !this.watchers.size) {
+        this.stopWatching?.()
+        this.stopWatching = undefined
+      }
+    }
   }
 
   async getEthereumProvider(options?: {
@@ -907,17 +612,12 @@ export class EmbeddedWalletApi {
     }
     const finalOptions = { ...defaultOptions, ...options }
 
-    const authentication = await Authentication.fromStorage(this.storage)
-    const account = await Account.fromStorage(this.storage)
-
     if (!this.provider) {
       this.provider = new EvmProvider({
         storage: this.storage,
         openfortEventEmitter: this.eventEmitter,
         ensureSigner: this.ensureSigner.bind(this),
-        account: account || undefined,
-        authentication: authentication || undefined,
-        backendApiClients: this.backendApiClients,
+        backendApiClients: this.sdk.clients,
         feeSponsorshipId: finalOptions.feeSponsorship,
         validateAndRefreshSession: this.validateAndRefreshToken.bind(this),
         chains: finalOptions.chains,
@@ -944,28 +644,16 @@ export class EmbeddedWalletApi {
         })
       }
 
-      // Deliberately do NOT call getIframeManager() here: it would create the
-      // iframe element without connecting to it. The child page connects once
-      // at load with a bounded handshake timeout — an iframe created by a
-      // probe and left unconnected produces a child that has already given up
-      // by the time the first real operation starts its handshake.
+      // Probing an unconnected frame would consume its one handshake.
       const iframeManager = this.iframeManager
       if (!iframeManager?.isLoaded()) {
         return false
       }
 
-      // Test connection by getting current device
       const auth = await Authentication.fromStorage(this.storage)
-      if (auth) {
-        try {
-          await iframeManager.getCurrentDevice(auth.userId)
-          return true
-        } catch (_error) {
-          return false
-        }
-      }
-
-      return iframeManager.isLoaded()
+      if (!auth) return iframeManager.isLoaded()
+      await iframeManager.getCurrentDevice(auth.userId)
+      return true
     } catch (error) {
       debugLog('Ping failed:', error)
       return false
@@ -973,11 +661,7 @@ export class EmbeddedWalletApi {
   }
 
   getURL(): string {
-    const configuration = SDKConfiguration.getInstance()
-    if (!configuration) {
-      throw new ConfigurationError('Configuration not found')
-    }
-    return configuration.iframeUrl
+    return this.sdk.configuration.iframeUrl
   }
 
   async setMessagePoster(poster: MessagePoster): Promise<void> {
@@ -986,10 +670,13 @@ export class EmbeddedWalletApi {
     }
 
     this.messagePoster = poster
+    this.messenger?.destroy()
+    this.iframeManager?.destroy()
+    this.clearConnection()
+  }
 
-    if (this.messenger) this.messenger.destroy()
-    if (this.iframeManager) this.iframeManager.destroy()
-
+  private clearConnection() {
+    // Keep the EIP-6963 provider identity and its event subscriptions across logins.
     this.signer = null
     this.signerPromise = null
     this.iframeManager = null
@@ -998,91 +685,37 @@ export class EmbeddedWalletApi {
   }
 
   private async handleLogout(): Promise<void> {
-    // A configured account means a PRIOR session's connection may have left
-    // signer state persisted inside the embed (the device share in the iframe
-    // origin's localStorage survives page reloads), even if this page load
-    // never connected. Capture before clearing so we know whether a
-    // best-effort iframe-side flush is warranted below.
     let hadConfiguredAccount = false
     try {
       hadConfiguredAccount = (await Account.fromStorage(this.storage)) !== null
     } catch {}
-
-    // Clear Account from storage first — ensures getEmbeddedState() returns
-    // EMBEDDED_SIGNER_NOT_CONFIGURED on next login even if iframe disconnect fails
     this.storage.remove(StorageKeys.ACCOUNT)
 
-    // In React Native, if no messagePoster is set, we can't communicate with the WebView
-    // Skip signer disconnect since there's no iframe/WebView storage to clear
     if (typeof document === 'undefined' && !this.messagePoster) {
-      debugLog('Skipping signer disconnect: no messagePoster available in non-browser environment')
-      this.messenger = null
-      this.iframeManager = null
-      this.iframeManagerPromise = null
-      this.signer = null
-      this.signerPromise = null
+      this.clearConnection()
       return
     }
+
     try {
       if (this.signer && this.iframeManager?.isLoaded()) {
-        // Live connection: tell the embed to flush its signer state.
-        // disconnect() is bounded by the logout RPC timeout in IframeManager,
-        // so a frozen iframe cannot hang the logout flow indefinitely.
         await this.signer.disconnect()
       } else if (hadConfiguredAccount) {
-        // No live connection (e.g. the page reloaded since the wallet was
-        // configured), but the embed may still hold persisted signer state
-        // from the session that configured it. Best-effort, time-boxed flush
-        // — never allowed to block or fail the logout (this catch swallows
-        // everything, and the handshake attempt is raced against a deadline).
+        // After reload the iframe can still have persisted signer state.
         await this.flushIframeStateOnLogout()
       }
-    } catch {}
-
-    // Tear down the manager (window listener, MessagePort, iframe connection)
-    // rather than just dropping the reference — see getIframeManager().
-    // In React Native the remote must NOT be notified: a penpal DESTROY makes
-    // the WebView child remove its message listeners permanently (the child
-    // connects once and the SDK cannot reload a WebView), bricking every
-    // subsequent login until the host remounts the WebView.
-    this.iframeManager?.destroy({ notifyRemote: !this.messagePoster })
-
-    // Drop the hidden iframe element too (browser mode): after destroy() the
-    // child page can never reconnect to this manager, and a best-effort flush
-    // above may have created the element on a page that otherwise had none.
-    if (typeof document !== 'undefined') {
-      document.getElementById('openfort-iframe')?.remove()
+    } catch {
+      // A stalled embed must not prevent local logout.
     }
 
-    // The EvmProvider is deliberately NOT dropped here. It subscribes to the
-    // shared event emitter in its constructor and is announced via EIP-6963
-    // (external code holds the instance across sessions), so recreating it per
-    // login cycle accumulated listeners on the shared emitter without bound.
-    // Its own ON_LOGOUT handler clears the cached signer and emits disconnect;
-    // the next request rebuilds through ensureSigner.
-    this.messenger = null
-    this.iframeManager = null
-    this.iframeManagerPromise = null
-    this.signer = null
-    this.signerPromise = null
+    // A React Native WebView cannot reconnect after receiving DESTROY.
+    this.iframeManager?.destroy({ notifyRemote: !this.messagePoster })
+    if (typeof document !== 'undefined') document.getElementById('openfort-iframe')?.remove()
+    this.clearConnection()
   }
 
-  /**
-   * Best-effort flush of the embed's persisted signer state during a logout
-   * that has no live connection. Bounded twice over: the handshake attempt is
-   * raced against a short deadline so an unreachable embed cannot stall the
-   * logout, and the logout RPC itself is bounded inside IframeManager. Errors
-   * propagate to handleLogout's catch — logout always completes locally.
-   */
   private async flushIframeStateOnLogout(): Promise<void> {
     const manager = await this.getIframeManager()
-    // Suppress connection-lost notification: this is an opportunistic flush
-    // during logout — hosts must not react to its failure.
     const initPromise = manager.initialize({ suppressConnectionLostNotify: true })
-    // The race below can abandon initPromise (deadline elapsed; the destroy()
-    // in handleLogout rejects it later) — pre-attach a handler so the
-    // abandoned rejection is not an unhandled rejection.
-    initPromise.catch(() => {})
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined
     try {
       await Promise.race([
@@ -1102,49 +735,21 @@ export class EmbeddedWalletApi {
 
   async onMessage(message: Record<string, unknown>): Promise<void> {
     if (!message || typeof message !== 'object') {
-      debugLog('Invalid message received:', message)
       return
     }
 
-    debugLog('[HANDSHAKE DEBUG] EmbeddedWalletApi onMessage:', message)
-
-    // onMessage is the React Native WebView entry point. In browser mode
-    // (no messagePoster) there is nothing to route the message to — and
-    // falling through to getIframeManager() would create an iframe element
-    // without ever connecting to it, leaving a child whose one connection
-    // attempt times out before the first real operation.
-    if (!this.messagePoster) {
-      debugLog('[HANDSHAKE DEBUG] onMessage ignored: no messagePoster configured (browser mode)')
-      return
-    }
-
-    // Check if this is a penpal message
+    // Browser-mode messages must never spin up an unconnected iframe.
+    if (!this.messagePoster) return
     const isPenpalMessage =
       (message.namespace === 'penpal' && message.type === 'SYN') ||
       (message.penpal && typeof message.penpal === 'string')
 
-    // If we have a ReactNativeMessenger already created, pass the message directly to it
-    // This handles the case where synAck arrives while IframeManager is still initializing
     if (isPenpalMessage && this.messenger) {
-      debugLog('[HANDSHAKE DEBUG] Passing message directly to existing ReactNativeMessenger')
       this.messenger.handleMessage(message)
       return
     }
-
-    // Get or create iframe manager
     const iframeManager = await this.getIframeManager()
-    debugLog(`[HANDSHAKE DEBUG] IframeManager obtained, isLoaded: ${iframeManager.isLoaded()}`)
-
-    // If this is a penpal message and we haven't initialized yet,
-    // we need to ensure the connection is set up to handle it
-    if (isPenpalMessage && !iframeManager.isLoaded()) {
-      debugLog('[HANDSHAKE DEBUG] Received penpal message before connection initialized, setting up connection...')
-      // The connection will be initialized when we call onMessage
-    }
-
-    debugLog('[HANDSHAKE DEBUG] Calling iframeManager.onMessage')
     await iframeManager.onMessage(message)
-    debugLog('[HANDSHAKE DEBUG] iframeManager.onMessage completed')
   }
 
   isReady(): boolean {

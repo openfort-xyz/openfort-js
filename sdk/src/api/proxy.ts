@@ -1,8 +1,7 @@
 import type { BackendApiClients } from '@openfort/openapi-clients'
-import { SDKConfiguration } from '../core/config/config'
 import { OPENFORT_AUTH_ERROR_CODES } from '../core/errors/authErrorCodes'
 import { ConfigurationError, SignerError } from '../core/errors/openfortError'
-import { withApiError } from '../core/errors/withApiError'
+import { call } from '../core/errors/withApiError'
 import type { IStorage } from '../storage/istorage'
 import type { SessionResponse, TransactionResponse } from '../types/types'
 
@@ -29,10 +28,6 @@ export class ProxyApi {
     optimistic: boolean = false
   ): Promise<TransactionResponse> {
     await this.ensureInitialized()
-    const configuration = SDKConfiguration.getInstance()
-    if (!configuration) {
-      throw new ConfigurationError('Configuration not found')
-    }
     await this.validateAndRefreshToken()
     let newSignature = signature
     if (!newSignature) {
@@ -59,13 +54,10 @@ export class ProxyApi {
         waitForReceipt: !optimistic,
       },
     }
-    return withApiError<TransactionResponse>(
-      async () => {
-        const result = await this.backendApiClients.transactionsApi.submitTransactionSignatureV2(request)
-        return result.data as TransactionResponse
-      },
-      { context: 'sendTransactionSignatureRequest' }
+    const response = await call('sendTransactionSignatureRequest', () =>
+      this.backendApiClients.transactionsApi.submitTransactionSignatureV2(request)
     )
+    return response as TransactionResponse
   }
 
   async sendSignatureSessionRequest(
@@ -82,12 +74,6 @@ export class ProxyApi {
       },
     }
 
-    return withApiError<SessionResponse>(
-      async () => {
-        const result = await this.backendApiClients.sessionsApi.signatureSession(request)
-        return result.data
-      },
-      { context: 'sendSignatureSessionRequest' }
-    )
+    return call('sendSignatureSessionRequest', () => this.backendApiClients.sessionsApi.signatureSession(request))
   }
 }

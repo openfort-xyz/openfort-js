@@ -54,3 +54,47 @@ describe('EmbeddedSigner.sign', () => {
     expect(eventEmitter.emit).not.toHaveBeenCalled()
   })
 })
+
+describe('EmbeddedSigner.configure', () => {
+  it.each([1, 2])('recovers the matching account or switches from the first account for chain %s', async (chainId) => {
+    const { SDKConfiguration } = await import('../core/config/config')
+    const { AccountTypeEnum, ChainTypeEnum, OpenfortEvents } = await import('../types/types')
+    const storage = makeStorage()
+    vi.mocked(storage.get).mockImplementation(async (key) =>
+      key === StorageKeys.AUTHENTICATION ? JSON.stringify({ type: 'session', userId: 'player' }) : null
+    )
+    const account = {
+      id: 'acc_1',
+      address: '0xabc',
+      accountType: AccountTypeEnum.SMART_ACCOUNT,
+      chainType: ChainTypeEnum.EVM,
+      chainId: 1,
+      smartAccount: { salt: '123' },
+      recoveryMethod: 'project',
+    }
+    const sdkConfiguration = new SDKConfiguration({ baseConfiguration: { publishableKey: 'pk_test' } })
+    const iframe = {
+      sdkConfiguration,
+      recover: vi.fn().mockResolvedValue({ account: account.id }),
+      switchChain: vi.fn().mockResolvedValue({ account: 'acc_2' }),
+    }
+    const api = {
+      getAccountsV2: vi.fn().mockResolvedValue({ data: { data: [account] } }),
+      getAccountV2: vi.fn().mockResolvedValue({ data: { ...account, chainId, id: `acc_${chainId}` } }),
+    }
+    const emit = vi.fn()
+    const signer = new EmbeddedSigner(iframe as any, storage, { accountsV2Api: api } as any, {} as any, { emit } as any)
+    const result = await signer.configure({
+      accountType: account.accountType,
+      chainType: account.chainType,
+      chainId,
+      getPasskeyKeyFn: vi.fn(),
+    })
+    expect(result).toMatchObject({ id: `acc_${chainId}`, chainId, salt: '123', recoveryMethod: 'automatic' })
+    expect(iframe.recover).toHaveBeenCalledWith({ account: 'acc_1' })
+    expect(iframe.switchChain).toHaveBeenCalledTimes(chainId === 1 ? 0 : 1)
+    expect(api.getAccountV2).toHaveBeenCalledTimes(chainId === 1 ? 0 : 1)
+    expect(emit).toHaveBeenCalledWith(OpenfortEvents.ON_SWITCH_ACCOUNT, account.address)
+    expect(storage.save).toHaveBeenCalledWith(StorageKeys.ACCOUNT, expect.any(String))
+  })
+})

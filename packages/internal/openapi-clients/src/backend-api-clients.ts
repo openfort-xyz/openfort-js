@@ -5,10 +5,8 @@ import axios, {
 } from "axios";
 import axiosRetry from "axios-retry";
 import {
-	AccsV1Api,
 	AccsV2Api,
-	AuthV1Api as AuthenticationApi,
-	AuthV2Api as AuthenticationV2Api,
+	AuthV2Api,
 	FundingApi,
 	RPCApi,
 	SessionsApi,
@@ -117,8 +115,6 @@ export class BackendApiClients {
 
 	public transactionsApi: TransactionsApi;
 
-	public accountsApi: AccsV1Api;
-
 	public accountsV2Api: AccsV2Api;
 
 	public rpcApi: RPCApi;
@@ -127,14 +123,9 @@ export class BackendApiClients {
 
 	public fundingApi: FundingApi;
 
-
-	public authApi: AuthenticationV2Api;
+	public authApi: AuthV2Api;
 
 	public userApi: UsersApi;
-
-
-	public authenticationApi: AuthenticationApi;
-
 
 	private storage?: IStorage;
 
@@ -204,13 +195,7 @@ export class BackendApiClients {
 
 		const authConfig = createConfig(authConfigOptions);
 
-		this.authenticationApi = new AuthenticationApi(
-			this.config.backend,
-			undefined,
-			this.axiosInstance,
-		);
-
-		this.authApi = new AuthenticationV2Api(
+		this.authApi = new AuthV2Api(
 			authConfig,
 			undefined,
 			this.axiosInstance,
@@ -221,11 +206,6 @@ export class BackendApiClients {
 			this.axiosInstance,
 		);
 		this.transactionsApi = new TransactionsApi(
-			this.config.backend,
-			undefined,
-			this.axiosInstance,
-		);
-		this.accountsApi = new AccsV1Api(
 			this.config.backend,
 			undefined,
 			this.axiosInstance,

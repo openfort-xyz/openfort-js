@@ -138,8 +138,6 @@ export class SDKConfiguration {
 
   readonly onRequest?: (info: OpenfortRequestInfo) => void
 
-  static instance: SDKConfiguration | null = null
-
   constructor({
     baseConfiguration,
     shieldConfiguration,
@@ -172,11 +170,5 @@ export class SDKConfiguration {
     if (overrides?.crypto?.digest) {
       setCryptoDigestOverride(overrides.crypto.digest)
     }
-
-    SDKConfiguration.instance = this
-  }
-
-  static getInstance(): SDKConfiguration | null {
-    return SDKConfiguration.instance
   }
 }

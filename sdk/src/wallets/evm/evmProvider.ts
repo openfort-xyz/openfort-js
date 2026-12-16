@@ -3,7 +3,6 @@ import type { BackendApiClients } from '@openfort/openapi-clients'
 import { Account } from '../../core/configuration/account'
 import { Authentication } from '../../core/configuration/authentication'
 import type { IStorage } from '../../storage/istorage'
-import type { GrantPermissionsParameters } from '../../types'
 import { AccountTypeEnum, type OpenfortEventMap, OpenfortEvents } from '../../types/types'
 import { defaultChainRpcs } from '../../utils/chains'
 import { numberToHex } from '../../utils/crypto'
@@ -11,16 +10,16 @@ import TypedEventEmitter from '../../utils/typedEventEmitter'
 import type { EmbeddedSigner } from '../embedded'
 import type { Signer } from '../isigner'
 import { addEthereumChain } from './addEthereumChain'
+import type { BackendContext, SigningContext } from './backend'
 import { estimateGas } from './estimateGas'
 import { getAssets } from './getAssets'
-import { type GetCallsStatusParameters, getCallStatus } from './getCallsStatus'
+import { getCallStatus } from './getCallsStatus'
 import { JsonRpcError, ProviderErrorCode, RpcErrorCode } from './JsonRpcError'
 import { normalizeRpcErrorMessage } from './normalizeRpcError'
 import { personalSign } from './personalSign'
 import { registerSession } from './registerSession'
-import { type RevokePermissionsRequestParams, revokeSession } from './revokeSession'
+import { revokeSession } from './revokeSession'
 import { sendCallsSync } from './sendCallSync'
-import { sendCalls } from './sendCalls'
 import { signTypedDataV4 } from './signTypedDataV4'
 import {
   type Provider,
@@ -35,114 +34,61 @@ type EvmProviderInput = {
   storage: IStorage
   ensureSigner: () => Promise<EmbeddedSigner>
   chains?: Record<number, string>
-  account?: Account
-  authentication?: Authentication
   backendApiClients: BackendApiClients
   openfortEventEmitter: TypedEventEmitter<OpenfortEventMap>
   feeSponsorshipId?: string
   validateAndRefreshSession: () => Promise<void>
 }
 
+const passthrough = new Set([
+  'eth_gasPrice',
+  'eth_getBalance',
+  'eth_sendRawTransaction',
+  'eth_getCode',
+  'eth_getStorageAt',
+  'eth_call',
+  'eth_blockNumber',
+  'eth_getBlockByHash',
+  'eth_getBlockByNumber',
+  'eth_getTransactionByHash',
+  'eth_getTransactionReceipt',
+  'eth_getTransactionCount',
+])
+
+function unsupported(method: string): never {
+  throw new JsonRpcError(ProviderErrorCode.UNSUPPORTED_METHOD, `${method}: Method not supported`)
+}
+
+function unauthorized(): never {
+  throw new JsonRpcError(ProviderErrorCode.UNAUTHORIZED, 'Unauthorized - call eth_requestAccounts first')
+}
+
 export class EvmProvider implements Provider {
-  readonly #storage: IStorage
-
+  readonly #options: EvmProviderInput
+  readonly #eventEmitter = new TypedEventEmitter<ProviderEventMap>()
+  #rpcProvider: StaticJsonRpcProvider | null = null
   #feeSponsorshipId?: string
+  public readonly isOpenfort: boolean = true
 
-  #customChains?: Record<number, string>
+  constructor(options: EvmProviderInput) {
+    this.#options = options
+    this.#feeSponsorshipId = options.feeSponsorshipId
+    options.openfortEventEmitter.on(OpenfortEvents.ON_LOGOUT, () => {
+      this.#rpcProvider = null
+      this.#eventEmitter.emit(ProviderEvent.DISCONNECT, { code: 4900, message: 'Disconnected' })
+      this.#eventEmitter.emit(ProviderEvent.ACCOUNTS_CHANGED, [])
+    })
+    options.openfortEventEmitter.on(OpenfortEvents.ON_SWITCH_ACCOUNT, (address) => {
+      this.#eventEmitter.emit(ProviderEvent.ACCOUNTS_CHANGED, [address])
+    })
+  }
 
-  #signer?: Signer
-
-  /**
-   * Updates the fee sponsorship ID for the provider
-   * @param newFeeSponsorshipId - The new fee sponsorship ID to use
-   */
   public updateFeeSponsorship(newFeeSponsorshipId: string) {
     this.#feeSponsorshipId = newFeeSponsorshipId
   }
 
-  readonly #validateAndRefreshSession: () => Promise<void>
-
-  readonly #eventEmitter: TypedEventEmitter<ProviderEventMap>
-
-  readonly #openfortEventEmitter: TypedEventEmitter<OpenfortEventMap>
-
-  #rpcProvider: StaticJsonRpcProvider | null = null
-
-  readonly #backendApiClients: BackendApiClients
-
-  public readonly isOpenfort: boolean = true
-
-  readonly #ensureSignerFn: () => Promise<EmbeddedSigner>
-
-  constructor({
-    storage,
-    backendApiClients,
-    openfortEventEmitter,
-    feeSponsorshipId,
-    ensureSigner,
-    chains,
-    validateAndRefreshSession,
-  }: EvmProviderInput) {
-    this.#ensureSignerFn = ensureSigner
-
-    this.#storage = storage
-
-    this.#customChains = chains
-
-    this.#feeSponsorshipId = feeSponsorshipId
-
-    this.#validateAndRefreshSession = validateAndRefreshSession
-
-    this.#backendApiClients = backendApiClients
-
-    this.#eventEmitter = new TypedEventEmitter<ProviderEventMap>()
-
-    this.#openfortEventEmitter = openfortEventEmitter
-
-    openfortEventEmitter.on(OpenfortEvents.ON_LOGOUT, this.#handleLogout)
-    openfortEventEmitter.on(OpenfortEvents.ON_SWITCH_ACCOUNT, this.#handleSwitchAccount)
-    openfortEventEmitter.on(OpenfortEvents.ON_EMBEDDED_WALLET_CONNECTION_LOST, this.#handleConnectionLost)
-  }
-
-  #ensureSigner = async (): Promise<Signer> => {
-    if (!this.#signer) {
-      this.#signer = await this.#ensureSignerFn()
-    }
-    return this.#signer
-  }
-
-  #handleConnectionLost = async () => {
-    // The iframe manager underneath the cached signer has been poisoned
-    // (RPC/handshake timeout) or superseded (embed reload). Drop the cache so
-    // the next request goes through the injected ensureSigner, which rebuilds
-    // against a fresh manager — otherwise every provider call keeps hitting
-    // the dead manager and throws 'Previous connection attempt failed' until
-    // logout.
-    this.#signer = undefined
-  }
-
-  #handleLogout = async () => {
-    this.#signer = undefined
-    // Session-scoped like the signer: the cached RPC provider is derived from
-    // the logged-in account's chainId, and this instance outlives logout.
-    this.#rpcProvider = null
-    this.#eventEmitter.emit(ProviderEvent.DISCONNECT, { code: 4900, message: 'Disconnected' })
-    this.#eventEmitter.emit(ProviderEvent.ACCOUNTS_CHANGED, [])
-  }
-
-  #handleSwitchAccount = async (address: string) => {
-    this.#eventEmitter.emit(ProviderEvent.ACCOUNTS_CHANGED, [address])
-  }
-
-  /**
-   * Resolves the RPC endpoint for a chain, preferring the caller-supplied one.
-   *
-   * @param chainId - EVM chain id to resolve an endpoint for.
-   * @returns The RPC URL to connect to.
-   * @throws {JsonRpcError} When the chain has neither a caller-supplied nor a built-in endpoint.
-   */
   #resolveRpcUrl(chainId: number): string {
-    const rpcUrl = this.#customChains?.[chainId] ?? defaultChainRpcs[chainId]
+    const rpcUrl = this.#options.chains?.[chainId] ?? defaultChainRpcs[chainId]
     if (!rpcUrl) {
       throw new JsonRpcError(
         RpcErrorCode.INVALID_PARAMS,
@@ -154,414 +100,215 @@ export class EvmProvider implements Provider {
 
   async getRpcProvider(): Promise<StaticJsonRpcProvider> {
     if (!this.#rpcProvider) {
-      const account = await Account.fromStorage(this.#storage)
-      // when accountTypeEnum is EOA, account.chainId will be undefined.
-      // we will always return the first configured chain in the provider if one is provided.
-      // otherwise we revert to 8453
+      const account = await Account.fromStorage(this.#options.storage)
+      // EOAs without a chain default to the first configured endpoint or Base.
       const chainId =
-        account?.chainId || (this.#customChains ? Number(Object.keys(this.#customChains)[0]) : undefined) || 8453
+        account?.chainId || (this.#options.chains ? Number(Object.keys(this.#options.chains)[0]) : undefined) || 8453
 
       const rpcUrl = this.#resolveRpcUrl(chainId)
-      await import('@ethersproject/providers').then((module) => {
-        this.#rpcProvider = new module.StaticJsonRpcProvider(rpcUrl)
-      })
+      const { StaticJsonRpcProvider } = await import('@ethersproject/providers')
+      this.#rpcProvider = new StaticJsonRpcProvider(rpcUrl)
     }
-    if (!this.#rpcProvider) {
-      throw new Error('RPC provider not initialized')
-    }
-
     return this.#rpcProvider
   }
 
-  async #performRequest(request: RequestArguments): Promise<any> {
-    switch (request.method) {
-      case 'eth_accounts': {
-        const account = await Account.fromStorage(this.#storage)
+  async #chainId() {
+    const { chainId } = await (await this.getRpcProvider()).detectNetwork()
+    return numberToHex(chainId)
+  }
+
+  async #account(unsupportedForEOA?: string) {
+    const account = await Account.fromStorage(this.#options.storage)
+    if (unsupportedForEOA && account?.accountType === AccountTypeEnum.EOA) unsupported(unsupportedForEOA)
+    return account
+  }
+
+  async #session(account: Account | null, authentication: Authentication | null): Promise<BackendContext> {
+    if (!account || !authentication) unauthorized()
+    await this.#options.validateAndRefreshSession()
+    return {
+      account,
+      authentication,
+      backendClient: this.#options.backendApiClients,
+      feeSponsorshipId: this.#feeSponsorshipId,
+    }
+  }
+
+  async #read(unsupportedForEOA?: string) {
+    const account = await this.#account(unsupportedForEOA)
+    return this.#session(account, await Authentication.fromStorage(this.#options.storage))
+  }
+
+  async #permissions(unsupportedForEOA?: string): Promise<SigningContext> {
+    const account = await this.#account(unsupportedForEOA)
+    const signer = await this.#options.ensureSigner()
+    const authentication = await Authentication.fromStorage(this.#options.storage)
+    return { ...(await this.#session(account, authentication)), signer }
+  }
+
+  async #signTransaction(
+    transaction: RpcTransactionRequest | undefined,
+    signer: Signer,
+    rpc: StaticJsonRpcProvider,
+    refresh: boolean
+  ) {
+    const { chainId } = await rpc.detectNetwork()
+    if (!transaction) {
+      throw new JsonRpcError(RpcErrorCode.INVALID_PARAMS, 'eth_signTransaction requires a transaction object')
+    }
+    if (!transaction.chainId) transaction.chainId = chainId.toString()
+
+    const { gas, ...rest } = parseTransactionRequest(transaction)
+    const types: Record<string, number> = { legacy: 0, eip2930: 1, eip1559: 2 }
+    const tx = {
+      ...rest,
+      gasLimit: gas,
+      to: rest.to ?? undefined,
+      type: rest.type && types[rest.type],
+    } as any
+    const { serialize } = await import('@ethersproject/transactions')
+    const { keccak256 } = await import('@ethersproject/keccak256')
+    const digest = keccak256(serialize(tx))
+    if (refresh) await this.#options.validateAndRefreshSession()
+    const signature = await signer.sign(digest, false, false)
+    const { splitSignature } = await import('@ethersproject/bytes')
+    return serialize(tx, splitSignature(signature))
+  }
+
+  async #send({ method, params }: RequestArguments) {
+    const [account, signer, authentication] = await Promise.all([
+      this.#account(),
+      this.#options.ensureSigner(),
+      Authentication.fromStorage(this.#options.storage),
+    ])
+    const isEOA = account?.accountType === AccountTypeEnum.EOA
+    // Error precedence differs for unsupported EOA calls and raw transactions.
+    if (isEOA && method === 'wallet_sendCalls') unsupported(method)
+    if (isEOA && authentication && method === 'eth_sendRawTransactionSync') unsupported(method)
+    const session = await this.#session(account, authentication)
+
+    if (isEOA) {
+      const rpc = await this.getRpcProvider()
+      const tx = await prepareEOATransaction(params?.[0], rpc, session.account.address)
+      const signed = await this.#signTransaction(tx, signer, rpc, false)
+      return rpc.send('eth_sendRawTransaction', [signed])
+    }
+
+    const calls = method === 'wallet_sendCalls' && params ? params[0].calls : params || []
+    const result = await sendCallsSync({ ...session, signer, params: calls, rpcProvider: await this.getRpcProvider() })
+    if (method === 'wallet_sendCalls') return result.id
+    return method === 'eth_sendTransaction' ? result.receipt.transactionHash : result
+  }
+
+  async #typedData({ method, params }: RequestArguments) {
+    const account = await this.#account()
+    const signer = await this.#options.ensureSigner()
+    if (!account) unauthorized()
+    await this.#options.validateAndRefreshSession()
+    return signTypedDataV4({
+      method,
+      params: params || [],
+      signer,
+      account,
+      implementationType: (account.implementationType || account.type)!,
+      rpcProvider: await this.getRpcProvider(),
+      eventEmitter: this.#options.openfortEventEmitter,
+    })
+  }
+
+  async #switchChain({ params }: RequestArguments) {
+    const signer = await this.#options.ensureSigner()
+    if (!Array.isArray(params) || !params.length) {
+      throw new JsonRpcError(RpcErrorCode.INVALID_PARAMS, 'Invalid parameters for wallet_switchEthereumChain')
+    }
+    await this.#options.validateAndRefreshSession()
+    const chainId = parseInt(params[0].chainId, 16)
+    const rpcUrl = this.#resolveRpcUrl(chainId)
+    try {
+      await signer.switchChain({ chainId })
+      const { StaticJsonRpcProvider } = await import('@ethersproject/providers')
+      this.#rpcProvider = new StaticJsonRpcProvider(rpcUrl)
+      this.#eventEmitter.emit(ProviderEvent.CHAIN_CHANGED, numberToHex(chainId))
+    } catch (error) {
+      throw new JsonRpcError(RpcErrorCode.INTERNAL_ERROR, `Failed to switch chain: ${(error as Error).message}`)
+    }
+    return null
+  }
+
+  readonly #methods = new Map(
+    Object.entries<(request: RequestArguments) => Promise<unknown>>({
+      eth_accounts: async () => {
+        const account = await this.#account()
         return account ? [account.address] : []
-      }
-      case 'eth_requestAccounts': {
-        const account = await Account.fromStorage(this.#storage)
-        if (account) {
-          const rpcProvider = await this.getRpcProvider()
-          const { chainId } = await rpcProvider.detectNetwork()
-          this.#eventEmitter.emit(ProviderEvent.ACCOUNTS_CONNECT, {
-            chainId: numberToHex(chainId),
-          })
-          return [account.address]
-        }
-
-        throw new JsonRpcError(
-          ProviderErrorCode.UNAUTHORIZED,
-          'Unauthorized - must be authenticated and configured with a signer.'
-        )
-      }
-      case 'eth_signTransaction': {
-        const account = await Account.fromStorage(this.#storage)
-        const signer = await this.#ensureSigner()
-        const authentication = await Authentication.fromStorage(this.#storage)
-        if (!account || !authentication) {
-          throw new JsonRpcError(ProviderErrorCode.UNAUTHORIZED, 'Unauthorized - call eth_requestAccounts first')
-        }
-
-        const rpcProvider = await this.getRpcProvider()
-        const { chainId } = await rpcProvider.detectNetwork()
-        const [transaction]: (RpcTransactionRequest | undefined)[] = request.params || []
-        if (!transaction) {
-          throw new JsonRpcError(RpcErrorCode.INVALID_PARAMS, `${request.method} requires a transaction object`)
-        }
-
-        if (!transaction.chainId) {
-          transaction.chainId = chainId.toString()
-        }
-
-        const parsedTransaction = parseTransactionRequest(transaction)
-        const { serialize } = await import('@ethersproject/transactions')
-
-        const typeToNumber = (type?: string): number | undefined => {
-          if (!type) return undefined
-          const mapping: Record<string, number> = {
-            legacy: 0,
-            eip2930: 1,
-            eip1559: 2,
-          }
-          return mapping[type]
-        }
-
-        // Convert to ethers.js UnsignedTransaction format
-        const { gas, ...rest } = parsedTransaction
-        const ethersTransaction = {
-          ...rest,
-          gasLimit: gas,
-          to: parsedTransaction.to ?? undefined,
-          type: typeToNumber(parsedTransaction.type),
-        } as any
-
-        // Serialize unsigned transaction and hash it to create the digest for signing
-        const unsignedTx = serialize(ethersTransaction)
-        const { keccak256 } = await import('@ethersproject/keccak256')
-        const digest = keccak256(unsignedTx)
-
-        await this.#validateAndRefreshSession()
-        const signature = await signer.sign(digest, false, false)
-
-        // Combine signature with transaction to create signed raw transaction
-        const { splitSignature } = await import('@ethersproject/bytes')
-        const sig = splitSignature(signature)
-        const signedTransaction = serialize(ethersTransaction, sig)
-
-        return signedTransaction
-      }
-      case 'eth_sendTransaction': {
-        // Parallelize storage reads and signer initialization
-        const [account, signer, authentication] = await Promise.all([
-          Account.fromStorage(this.#storage),
-          this.#ensureSigner(),
-          Authentication.fromStorage(this.#storage),
-        ])
-        if (!account || !authentication) {
-          throw new JsonRpcError(ProviderErrorCode.UNAUTHORIZED, 'Unauthorized - call eth_requestAccounts first')
-        }
-        await this.#validateAndRefreshSession()
-
-        if (account?.accountType === AccountTypeEnum.EOA) {
-          const [transaction] = request.params || []
-          const rpcProvider = await this.getRpcProvider()
-          const completeTransaction = await prepareEOATransaction(transaction, rpcProvider, account.address)
-
-          const signedTransaction = await this.#performRequest({
-            method: 'eth_signTransaction',
-            params: [completeTransaction],
-          })
-
-          return this.#performRequest({
-            method: 'eth_sendRawTransaction',
-            params: [signedTransaction],
-          })
-        }
-
-        return (
-          await sendCallsSync({
-            params: request.params || [],
-            signer,
-            account,
-            authentication,
-            backendClient: this.#backendApiClients,
-            rpcProvider: await this.getRpcProvider(),
-            feeSponsorshipId: this.#feeSponsorshipId,
-          })
-        ).receipt.transactionHash
-      }
-      case 'eth_sendRawTransactionSync': {
-        // Parallelize storage reads and signer initialization
-        const [account, signer, authentication] = await Promise.all([
-          Account.fromStorage(this.#storage),
-          this.#ensureSigner(),
-          Authentication.fromStorage(this.#storage),
-        ])
-        if (!account || !authentication) {
-          throw new JsonRpcError(ProviderErrorCode.UNAUTHORIZED, 'Unauthorized - call eth_requestAccounts first')
-        }
-        if (account?.accountType === AccountTypeEnum.EOA) {
-          throw new JsonRpcError(ProviderErrorCode.UNSUPPORTED_METHOD, `${request.method}: Method not supported`)
-        }
-        await this.#validateAndRefreshSession()
-        return await sendCallsSync({
-          params: request.params || [],
-          signer,
-          account,
-          authentication,
-          backendClient: this.#backendApiClients,
-          rpcProvider: await this.getRpcProvider(),
-          feeSponsorshipId: this.#feeSponsorshipId,
-        })
-      }
-      case 'eth_estimateGas': {
-        const account = await Account.fromStorage(this.#storage)
-        const authentication = await Authentication.fromStorage(this.#storage)
-        if (!account || !authentication) {
-          throw new JsonRpcError(ProviderErrorCode.UNAUTHORIZED, 'Unauthorized - call eth_requestAccounts first')
-        }
-        await this.#validateAndRefreshSession()
-        return await estimateGas({
-          params: request.params || [],
-          account,
-          authentication,
-          backendClient: this.#backendApiClients,
-          feeSponsorshipId: this.#feeSponsorshipId,
-        })
-      }
-      case 'eth_signTypedData':
-      case 'eth_signTypedData_v4': {
-        const account = await Account.fromStorage(this.#storage)
-        const signer = await this.#ensureSigner()
+      },
+      eth_requestAccounts: async () => {
+        const account = await this.#account()
         if (!account) {
-          throw new JsonRpcError(ProviderErrorCode.UNAUTHORIZED, 'Unauthorized - call eth_requestAccounts first')
+          throw new JsonRpcError(
+            ProviderErrorCode.UNAUTHORIZED,
+            'Unauthorized - must be authenticated and configured with a signer.'
+          )
         }
-        await this.#validateAndRefreshSession()
-
-        const rpcProvider = await this.getRpcProvider()
-
-        return await signTypedDataV4({
-          method: request.method,
-          params: request.params || [],
-          signer,
-          implementationType: (account.implementationType || account.type)!,
-          rpcProvider,
-          account,
-          eventEmitter: this.#openfortEventEmitter,
-        })
-      }
-      case 'personal_sign': {
-        const account = await Account.fromStorage(this.#storage)
-        if (!account) {
-          throw new JsonRpcError(ProviderErrorCode.UNAUTHORIZED, 'Unauthorized - call eth_requestAccounts first')
-        }
-        const signer = await this.#ensureSigner()
-        await this.#validateAndRefreshSession()
-
-        return await personalSign({
-          params: request.params || [],
-          signer,
-          account,
-          eventEmitter: this.#openfortEventEmitter,
-        })
-      }
-      case 'eth_chainId': {
-        // Call detect network to fetch the chainId so to take advantage of
-        // the caching layer provided by StaticJsonRpcProvider.
-        // In case Openfort is changed from StaticJsonRpcProvider to a
-        // JsonRpcProvider, this function will still work as expected given
-        // that detectNetwork call _uncachedDetectNetwork which will force
-        // the provider to re-fetch the chainId from remote.
-        const rpcProvider = await this.getRpcProvider()
-        const { chainId } = await rpcProvider.detectNetwork()
-        return numberToHex(chainId)
-      }
-      case 'wallet_switchEthereumChain': {
-        const signer = await this.#ensureSigner()
-        if (!request.params || !Array.isArray(request.params) || request.params.length === 0) {
-          throw new JsonRpcError(RpcErrorCode.INVALID_PARAMS, 'Invalid parameters for wallet_switchEthereumChain')
-        }
-        await this.#validateAndRefreshSession()
-
-        const chainIdNumber = parseInt(request.params[0].chainId, 16)
-        // Resolved up front so an unknown chain fails before the signer switches to it.
-        const rpcUrl = this.#resolveRpcUrl(chainIdNumber)
-
-        try {
-          await signer.switchChain({ chainId: chainIdNumber })
-          await import('@ethersproject/providers').then((module) => {
-            this.#rpcProvider = new module.StaticJsonRpcProvider(rpcUrl)
-          })
-          this.#eventEmitter.emit(ProviderEvent.CHAIN_CHANGED, numberToHex(chainIdNumber))
-        } catch (error) {
-          const err = error as Error
-          throw new JsonRpcError(RpcErrorCode.INTERNAL_ERROR, `Failed to switch chain: ${err.message}`)
-        }
-        return null
-      }
-      case 'wallet_addEthereumChain': {
-        await this.#ensureSigner() // Ensure signer exists
-        const rpcProvider = await this.getRpcProvider()
-        return await addEthereumChain({
-          params: request.params || [],
-          rpcProvider,
-          storage: this.#storage,
-        })
-      }
-      // EIP-5792: Wallet Call API
-      case 'wallet_showCallsStatus': {
-        return null
-      }
-      case 'wallet_getCallsStatus': {
-        const account = await Account.fromStorage(this.#storage)
-        if (account?.accountType === AccountTypeEnum.EOA) {
-          throw new JsonRpcError(ProviderErrorCode.UNSUPPORTED_METHOD, `${request.method}: Method not supported`)
-        }
-        const authentication = await Authentication.fromStorage(this.#storage)
-        if (!account || !authentication) {
-          throw new JsonRpcError(ProviderErrorCode.UNAUTHORIZED, 'Unauthorized - call eth_requestAccounts first')
-        }
-        await this.#validateAndRefreshSession()
-
-        return await getCallStatus({
-          params: (request.params || ({} as unknown)) as GetCallsStatusParameters,
-          authentication,
-          backendClient: this.#backendApiClients,
-          account,
-        })
-      }
-      case 'wallet_sendCalls': {
-        // Parallelize storage reads and signer initialization
-        const [account, signer, authentication] = await Promise.all([
-          Account.fromStorage(this.#storage),
-          this.#ensureSigner(),
-          Authentication.fromStorage(this.#storage),
-        ])
-        if (account?.accountType === AccountTypeEnum.EOA) {
-          throw new JsonRpcError(ProviderErrorCode.UNSUPPORTED_METHOD, `${request.method}: Method not supported`)
-        }
-        if (!account || !authentication) {
-          throw new JsonRpcError(ProviderErrorCode.UNAUTHORIZED, 'Unauthorized - call eth_requestAccounts first')
-        }
-        await this.#validateAndRefreshSession()
-        const result = await sendCalls({
-          params: request.params ? request.params[0].calls : [],
-          signer,
-          account,
-          authentication,
-          backendClient: this.#backendApiClients,
-          rpcProvider: await this.getRpcProvider(),
-          feeSponsorshipId: this.#feeSponsorshipId,
-        })
-        return result
-      }
-      case 'wallet_grantPermissions': {
-        const account = await Account.fromStorage(this.#storage)
-        if (account?.accountType === AccountTypeEnum.EOA) {
-          throw new JsonRpcError(ProviderErrorCode.UNSUPPORTED_METHOD, `${request.method}: Method not supported`)
-        }
-        const signer = await this.#ensureSigner()
-        const authentication = await Authentication.fromStorage(this.#storage)
-        if (!account || !authentication) {
-          throw new JsonRpcError(ProviderErrorCode.UNAUTHORIZED, 'Unauthorized - call eth_requestAccounts first')
-        }
-        await this.#validateAndRefreshSession()
-
-        return await registerSession({
-          params: (request.params || ([] as unknown)) as GrantPermissionsParameters[],
-          signer,
-          account,
-          authentication,
-          backendClient: this.#backendApiClients,
-          feeSponsorshipId: this.#feeSponsorshipId,
-        })
-      }
-      // EIP-7715: Wallet Session Key API
-      case 'wallet_revokePermissions': {
-        const account = await Account.fromStorage(this.#storage)
-        const signer = await this.#ensureSigner()
-        const authentication = await Authentication.fromStorage(this.#storage)
-        if (!account || !authentication) {
-          throw new JsonRpcError(ProviderErrorCode.UNAUTHORIZED, 'Unauthorized - call eth_requestAccounts first')
-        }
-        await this.#validateAndRefreshSession()
-
-        return await revokeSession({
-          params: (request.params || ([] as unknown)) as RevokePermissionsRequestParams[],
-          signer,
-          account,
-          authentication,
-          backendClient: this.#backendApiClients,
-          feeSponsorshipId: this.#feeSponsorshipId,
-        })
-      }
-      case 'wallet_getCapabilities': {
-        const account = await Account.fromStorage(this.#storage)
-        if (account?.accountType === AccountTypeEnum.EOA) {
-          throw new JsonRpcError(ProviderErrorCode.UNSUPPORTED_METHOD, `${request.method}: Method not supported`)
-        }
-        const rpcProvider = await this.getRpcProvider()
-        const { chainId } = await rpcProvider.detectNetwork()
-        const capabilities = {
-          [numberToHex(chainId)]: {
+        this.#eventEmitter.emit(ProviderEvent.ACCOUNTS_CONNECT, { chainId: await this.#chainId() })
+        return [account.address]
+      },
+      eth_chainId: () => this.#chainId(),
+      eth_signTransaction: async ({ params }) => {
+        const account = await this.#account()
+        const signer = await this.#options.ensureSigner()
+        const auth = await Authentication.fromStorage(this.#options.storage)
+        if (!account || !auth) unauthorized()
+        return this.#signTransaction(params?.[0], signer, await this.getRpcProvider(), true)
+      },
+      eth_sendTransaction: (request) => this.#send(request),
+      eth_sendRawTransactionSync: (request) => this.#send(request),
+      eth_estimateGas: async ({ params }) => estimateGas({ ...(await this.#read()), params: params || [] }),
+      eth_signTypedData: (request) => this.#typedData(request),
+      eth_signTypedData_v4: (request) => this.#typedData(request),
+      personal_sign: async ({ params }) => {
+        const account = await this.#account()
+        if (!account) unauthorized()
+        const signer = await this.#options.ensureSigner()
+        await this.#options.validateAndRefreshSession()
+        return personalSign({ params: params || [], signer, account, eventEmitter: this.#options.openfortEventEmitter })
+      },
+      wallet_switchEthereumChain: (request) => this.#switchChain(request),
+      wallet_addEthereumChain: async ({ params }) =>
+        addEthereumChain({ params: params || [], rpcProvider: await this.getRpcProvider() }),
+      wallet_showCallsStatus: async () => null,
+      wallet_getCallsStatus: async ({ method, params }) =>
+        getCallStatus({ ...(await this.#read(method)), params: params || [] }),
+      wallet_sendCalls: (request) => this.#send(request),
+      wallet_grantPermissions: async ({ method, params }) =>
+        registerSession({ ...(await this.#permissions(method)), params: params || [] }),
+      wallet_revokePermissions: async ({ params }) =>
+        revokeSession({ ...(await this.#permissions()), params: params || [] }),
+      wallet_getAssets: async ({ params }) => getAssets({ ...(await this.#read()), params: params?.[0] }),
+      wallet_getCapabilities: async ({ method }) => {
+        await this.#account(method)
+        return {
+          [await this.#chainId()]: {
             permissions: {
               supported: true,
               signerTypes: ['account', 'key'],
               keyTypes: ['secp256k1'],
               permissionTypes: ['contract-calls'],
             },
-            paymasterService: {
-              supported: true,
-            },
-            atomicBatch: {
-              supported: true,
-            },
+            paymasterService: { supported: true },
+            atomicBatch: { supported: true },
           },
         }
-        return capabilities
-      }
-      case 'wallet_getAssets': {
-        const account = await Account.fromStorage(this.#storage)
-        const authentication = await Authentication.fromStorage(this.#storage)
-        if (!account || !authentication) {
-          throw new JsonRpcError(ProviderErrorCode.UNAUTHORIZED, 'Unauthorized - call eth_requestAccounts first')
-        }
-        await this.#validateAndRefreshSession()
-        return await getAssets({
-          params: request.params?.[0],
-          account,
-          authentication,
-          backendClient: this.#backendApiClients,
-        })
-      }
-      // Pass through methods
-      case 'eth_gasPrice':
-      case 'eth_getBalance':
-      case 'eth_sendRawTransaction':
-      case 'eth_getCode':
-      case 'eth_getStorageAt':
-      case 'eth_call':
-      case 'eth_blockNumber':
-      case 'eth_getBlockByHash':
-      case 'eth_getBlockByNumber':
-      case 'eth_getTransactionByHash':
-      case 'eth_getTransactionReceipt':
-      case 'eth_getTransactionCount': {
-        const rpcProvider = await this.getRpcProvider()
-        return rpcProvider.send(request.method, request.params || [])
-      }
-      default: {
-        throw new JsonRpcError(ProviderErrorCode.UNSUPPORTED_METHOD, `${request.method}: Method not supported`)
-      }
-    }
-  }
+      },
+    })
+  )
 
   public async request(request: RequestArguments): Promise<any> {
     try {
-      // Await so asynchronous failures (e.g. a node rejecting eth_sendTransaction)
-      // are caught here and surfaced as JsonRpcError instead of leaking raw.
-      return await this.#performRequest(request)
+      const { method, params } = request
+      if (passthrough.has(method)) return await (await this.getRpcProvider()).send(method, params || [])
+      const run = this.#methods.get(method)
+      if (!run) unsupported(method)
+      return await run(request)
     } catch (error: unknown) {
       if (error instanceof JsonRpcError) {
         throw error

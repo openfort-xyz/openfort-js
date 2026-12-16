@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { makeStorage } from '../__tests__/fixtures/storage'
 import type { IStorage } from '../storage/istorage'
+import { AccountTypeEnum, ChainTypeEnum } from '../types/types'
 import {
   IframeConnectionDestroyedError,
   IframeHandshakeTimeoutError,
@@ -87,7 +88,7 @@ function makeConfig() {
   } as any
 }
 
-// `sign()` calls `buildRequestConfiguration()`, which reads an Authentication
+// `sign()` calls `configuration()`, which reads an Authentication
 // out of storage and throws `SessionError` if none is present. The sign-path
 // tests need a connected, authenticated manager, so return a valid session
 // authentication for any `get`.
@@ -351,7 +352,7 @@ describe('IframeManager.sign timeout and empty-signature guard', () => {
 
   it('rethrows non-timeout penpal errors as-is without poisoning the manager', async () => {
     // CONNECTION_DESTROYED is mapped to a typed error elsewhere; use a code
-    // callRemote has no mapping for to prove the pass-through.
+    // rpc has no mapping for to prove the pass-through.
     const remote = {
       sign: vi.fn().mockRejectedValue(new PenpalError('TRANSMISSION_FAILED', 'send failed')),
     }
@@ -388,16 +389,6 @@ describe('IframeManager.sign timeout and empty-signature guard', () => {
     expect(remote.sign).not.toHaveBeenCalled()
   })
 
-  it('does not write iframe-version when the signature is empty', async () => {
-    const remote = { sign: vi.fn().mockResolvedValue({ signature: '', version: '7' }) }
-    const manager = await makeConnectedManager(remote)
-
-    const setItem = vi.spyOn(Storage.prototype, 'setItem')
-
-    await expect(manager.sign('0xdeadbeef')).rejects.toBeInstanceOf(IframeSignEmptyResponseError)
-    expect(setItem).not.toHaveBeenCalledWith('iframe-version', expect.anything())
-  })
-
   it('marks the manager failed on timeout so the parent rebuilds a fresh iframe on retry', async () => {
     const remote = {
       sign: vi.fn().mockRejectedValue(new PenpalError(METHOD_CALL_TIMEOUT, 'timed out after 90000ms')),
@@ -412,10 +403,10 @@ describe('IframeManager.sign timeout and empty-signature guard', () => {
     expect(manager.hasFailed).toBe(true)
   })
 
-  it('hits the post-await checkpoint when destroy() lands during buildRequestConfiguration', async () => {
+  it('hits the post-await checkpoint when destroy() lands during configuration', async () => {
     // Drives the genuine race the line-662 assertAlive() targets: the manager
     // is already initialized (so ensureConnection short-circuits to a live
-    // remote), then destroy() lands while buildRequestConfiguration awaits
+    // remote), then destroy() lands while configuration awaits
     // storage — the RPC must never fire.
     const remote = { sign: vi.fn().mockResolvedValue({ signature: '0xsig', version: '1' }) }
     const authJson = JSON.stringify({ type: 'session', token: 'tok_test', userId: 'user_test' })
@@ -441,7 +432,7 @@ describe('IframeManager.sign timeout and empty-signature guard', () => {
     const signPromise = manager.sign('0xdeadbeef')
     const assertion = expect(signPromise).rejects.toBeInstanceOf(SessionEndedBeforeSetupError)
 
-    // Let sign() reach the blocked storage.get inside buildRequestConfiguration,
+    // Let sign() reach the blocked storage.get inside configuration,
     // then tear the manager down before the checkpoint runs.
     await new Promise((resolve) => setTimeout(resolve, 0))
     manager.destroy()
@@ -519,12 +510,6 @@ describe('IframeManager per-call RPC timeouts', () => {
       timeout: 10_000,
       response: {},
       invoke: (m) => m.disconnect(),
-    },
-    {
-      method: 'updateAuthentication',
-      timeout: 30_000,
-      response: {},
-      invoke: (m) => m.updateAuthentication(),
     },
   ]
 
@@ -618,29 +603,16 @@ describe('IframeManager per-call RPC timeouts', () => {
     expect(caught.message).toMatch(/signing prompt may have been dismissed/i)
     expect(caught.error_description).toBe(caught.message)
   })
-
-  it('a sessionStorage SecurityError must not fail an operation that already succeeded', async () => {
-    const remote = { sign: vi.fn().mockResolvedValue({ signature: '0xsig', version: '1' }) }
-    const manager = await makeConnectedManager(remote)
-
-    // Storage-partitioned/sandboxed contexts throw on *access*, not just on
-    // quota — the diagnostic write must swallow it.
-    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
-      throw new DOMException('The operation is insecure.', 'SecurityError')
-    })
-
-    await expect(manager.sign('0xdeadbeef')).resolves.toBe('0xsig')
-  })
 })
 
-describe('IframeManager.handleError account clearing', () => {
+describe('IframeManager error handling account clearing', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
 
-  // Drives handleError through a real RPC: the remote resolves with an
+  // Drives the error mapping through a real RPC: the remote resolves with an
   // iframe error-response payload ({ error: ... }), which sign() routes
-  // through handleError.
+  // through the error mapping.
   async function signWithErrorResponse(errorValue: string) {
     const remote = { sign: vi.fn().mockResolvedValue({ uuid: 'u', error: errorValue }) }
     const storage = makeAuthedStorage()
@@ -803,5 +775,62 @@ describe('IframeManager remote-notification on teardown', () => {
 
     expect(connectionDestroy).toHaveBeenCalledTimes(1)
     expect(connectionDestroy).toHaveBeenCalledWith(false)
+  })
+})
+
+it('sends the account RPC wire format for cookie sessions without leaking fields across methods', async () => {
+  const remote = { create: vi.fn(), recover: vi.fn(), import: vi.fn(), sign: vi.fn() }
+  for (const fn of Object.values(remote)) fn.mockResolvedValue({ signature: '0xabc' })
+  vi.mocked(connect).mockReturnValue({ promise: Promise.resolve(remote), destroy: vi.fn() } as any)
+  const storage = makeAuthedStorage()
+  vi.mocked(storage.get).mockResolvedValue(JSON.stringify({ type: 'session', userId: 'player' }))
+  const manager = new IframeManager({ ...makeConfig(), cookieSession: true }, storage, makeMessenger() as any)
+  const params = { accountType: AccountTypeEnum.EOA, chainType: ChainTypeEnum.EVM }
+  await manager.create(params)
+  await manager.import({ ...params, privateKey: 'fake', chainId: 1 })
+  await manager.recover({ account: 'acc', entropy: { encryptionSession: 'session' } })
+  await manager.sign('message')
+
+  const common = {
+    uuid: expect.any(String),
+    playerID: 'player',
+    accessToken: null,
+    cookieSession: true,
+    recovery: { auth: 'openfort' },
+    encryptionSession: null,
+    encryptionKey: null,
+    passkey: null,
+    publishableKey: 'pk_test_xyz',
+    shieldAPIKey: 'shield_test_xyz',
+    nativeAppIdentifier: null,
+    openfortURL: 'https://api.test',
+    shieldURL: 'https://shield.test',
+    thirdPartyProvider: null,
+    thirdPartyTokenType: null,
+  }
+  expect(remote.create.mock.calls[0]?.[0]).toEqual({ ...common, ...params, action: 'create', chainId: null })
+  expect(remote.import.mock.calls[0]?.[0]).toEqual({
+    ...common,
+    ...params,
+    action: 'import',
+    chainId: 1,
+    privateKey: 'fake',
+  })
+  expect(remote.recover.mock.calls[0]?.[0]).toEqual({
+    ...common,
+    action: 'recover',
+    account: 'acc',
+    encryptionSession: 'session',
+    recovery: { auth: 'openfort', encryptionSession: 'session' },
+  })
+  expect(remote.sign.mock.calls[0]?.[0]).toMatchObject({
+    action: 'sign',
+    chainType: 'EVM',
+    message: 'message',
+    requestConfiguration: {
+      cookieSession: true,
+      token: undefined,
+      shieldAuthentication: { auth: 'openfort', token: undefined },
+    },
   })
 })

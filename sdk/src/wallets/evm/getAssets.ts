@@ -1,9 +1,5 @@
-import type { BackendApiClients } from '@openfort/openapi-clients'
-import type { JsonRpcResponse } from '@openfort/openapi-clients/dist/backend'
-import type { Account } from '../../core/configuration/account'
-import type { Authentication } from '../../core/configuration/authentication'
-import { withApiError } from '../../core/errors/withApiError'
-import { JsonRpcError, RpcErrorCode } from './JsonRpcError'
+import { type BackendContext, backendCall, requestOptions } from './backend'
+import { RpcErrorCode } from './JsonRpcError'
 import type { Hex } from './types'
 
 // EIP-7811 wallet_getAssets RPC request parameters
@@ -36,22 +32,13 @@ type WalletGetAssetsReturnType = {
   [chainId: Hex]: readonly Asset[]
 }
 
-type GetAssetsParams = {
-  backendClient: BackendApiClients
-  account: Account
-  authentication: Authentication
-  params?: WalletGetAssetsParameters
-}
-
-const fetchWalletAssets = async (
-  backendApiClients: BackendApiClients,
-  account: Account,
-  authentication: Authentication,
-  params?: WalletGetAssetsParameters
-): Promise<JsonRpcResponse> => {
-  return withApiError<JsonRpcResponse>(
-    async () => {
-      const response = await backendApiClients.rpcApi.handleRpcRequest(
+export async function getAssets(
+  input: BackendContext & { params?: WalletGetAssetsParameters }
+): Promise<WalletGetAssetsReturnType> {
+  const { account, params, backendClient } = input
+  const response = await backendCall(
+    () =>
+      backendClient.rpcApi.handleRpcRequest(
         {
           jsonRpcRequest: {
             method: 'wallet_getAssets',
@@ -65,39 +52,9 @@ const fetchWalletAssets = async (
             jsonrpc: '2.0',
           },
         },
-        {
-          headers: authentication.thirdPartyProvider
-            ? {
-                authorization: `Bearer ${backendApiClients.config.backend.accessToken}`,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-player-token': authentication.token,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-auth-provider': authentication.thirdPartyProvider,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-token-type': authentication.thirdPartyTokenType,
-              }
-            : {
-                authorization: `Bearer ${authentication.token}`,
-                // eslint-disable-next-line @typescript-eslint/naming-convention
-                'x-project-key': String(backendApiClients.config.backend.accessToken),
-              },
-        }
-      )
-      return response.data
-    },
-    { context: 'operation' }
+        requestOptions(input)
+      ),
+    RpcErrorCode.INTERNAL_ERROR
   )
-}
-
-export const getAssets = async ({
-  params,
-  account,
-  authentication,
-  backendClient,
-}: GetAssetsParams): Promise<WalletGetAssetsReturnType> => {
-  const response = await fetchWalletAssets(backendClient, account, authentication, params).catch((error) => {
-    throw new JsonRpcError(RpcErrorCode.INTERNAL_ERROR, error.message)
-  })
-
   return response.result
 }
