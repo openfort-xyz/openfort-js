@@ -36,7 +36,7 @@ overrides:
   "node-forge@<1.4.4": ">=1.4.4"
   "picomatch@<2.3.2": "^2.3.2"
   "picomatch@>=4.0.0 <4.0.4": ">=4.0.4"
-  "protobufjs": ">=8.6.6"
+  "protobufjs": ">=8.8.0 <9"
   "ws": ">=8.23.0"
   "fast-xml-builder": ">=1.1.7"
   "uuid": ">=11.1.1"
@@ -66,6 +66,9 @@ overrides:
   "fast-copy@<3.1.0": ">=3.1.0 <4"
   "cross-spawn@>=7.0.0 <7.1.0": ">=7.1.0 <8"
   "terser@>=5.0.0 <5.51.3": ">=5.51.3"
+  "@vanilla-extract/css>css-what": ">=8.1.0 <9"
+  "semver@>=6.0.0 <6.3.2": ">=6.3.2 <7"
+  "semver@>=7.0.0 <7.8.6": ">=7.8.6 <8"
 auditConfig:
   # elliptic@6.6.1 has no upstream fix; remove after dropping @ethersproject/*.
   ignoreCves:
