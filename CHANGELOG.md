@@ -1,5 +1,11 @@
 # @openfort/openfort-js
 
+## 2.8.1
+
+### Patch Changes
+
+- [#412](https://github.com/openfort-xyz/openfort-js/pull/412) [`5b7067a`](https://github.com/openfort-xyz/openfort-js/commit/5b7067adee8df3cfd93fe31713c2e089112a00e9) Thanks [@n00m4d](https://github.com/n00m4d)! - Simplified authentication, wallet messaging, and storage. Isolated session refresh and wallet state subscriptions across SDK instances and removed redundant requests.
+
 ## 2.8.0
 
 ### Minor Changes
