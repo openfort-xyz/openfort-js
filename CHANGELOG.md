@@ -1,5 +1,13 @@
 # @openfort/openfort-js
 
+## 2.8.2
+
+### Patch Changes
+
+- [#418](https://github.com/openfort-xyz/openfort-js/pull/418) [`cbeb857`](https://github.com/openfort-xyz/openfort-js/commit/cbeb857eb243dfa3e4af228200c2075f2fc14030) Thanks [@jamalavedra](https://github.com/jamalavedra)! - Omit `chainType` on iframe sign requests when not provided instead of defaulting to `'EVM'`.
+
+- [#419](https://github.com/openfort-xyz/openfort-js/pull/419) [`bab4bd6`](https://github.com/openfort-xyz/openfort-js/commit/bab4bd62733433825cdcbefec20b3bed581fb270) Thanks [@jamalavedra](https://github.com/jamalavedra)! - Update `axios` to `1.22.0` and remediate transitive security advisories.
+
 ## 2.8.1
 
 ### Patch Changes
