@@ -631,7 +631,7 @@ export class IframeManager {
       message,
       requireArrayify,
       requireHash,
-      chainType: chainType || 'EVM',
+      ...(chainType ? { chainType } : {}),
       requestConfiguration: (await this.configuration()).requestConfiguration,
     }))
     if (!signature) throw new IframeSignEmptyResponseError()
