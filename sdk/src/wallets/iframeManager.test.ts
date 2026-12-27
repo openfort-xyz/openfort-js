@@ -825,12 +825,19 @@ it('sends the account RPC wire format for cookie sessions without leaking fields
   })
   expect(remote.sign.mock.calls[0]?.[0]).toMatchObject({
     action: 'sign',
-    chainType: 'EVM',
     message: 'message',
     requestConfiguration: {
       cookieSession: true,
       token: undefined,
       shieldAuthentication: { auth: 'openfort', token: undefined },
     },
+  })
+  expect(remote.sign.mock.calls[0]?.[0]).not.toHaveProperty('chainType')
+
+  await manager.sign('message', undefined, undefined, ChainTypeEnum.SVM)
+  expect(remote.sign.mock.calls[1]?.[0]).toMatchObject({
+    action: 'sign',
+    chainType: ChainTypeEnum.SVM,
+    message: 'message',
   })
 })

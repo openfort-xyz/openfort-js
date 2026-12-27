@@ -70,7 +70,7 @@ export interface IframeRequests {
     message: string | Uint8Array
     requireArrayify?: boolean
     requireHash?: boolean
-    chainType: string
+    chainType?: string
   }
   switchChain: ConfiguredRequest & { action: 'switch-chain'; chainId: number }
   export: ConfiguredRequest & { action: 'export' }
